@@ -1,0 +1,495 @@
+diff --git a/Makefile b/Makefile
+index cc0acf5..84a0893 100644
+--- a/Makefile
++++ b/Makefile
+@@ -132,13 +132,13 @@ ccflags-y += -DCONFIG_RTW_ANDROID=$(CONFIG_RTW_ANDROID)
+ endif
+ 
+ ########################## Debug ###########################
+-CONFIG_RTW_DEBUG = y
++CONFIG_RTW_DEBUG = n
+ # default log level is _DRV_INFO_ = 4,
+ # please refer to "How_to_set_driver_debug_log_level.doc" to set the available level.
+ CONFIG_RTW_LOG_LEVEL = 0
+ 
+ # enable /proc/net/rtlxxxx/ debug interfaces
+-CONFIG_PROC_DEBUG = n
++CONFIG_PROC_DEBUG = y
+ 
+ ######################## Wake On Lan ##########################
+ CONFIG_WOWLAN = n
+diff --git a/core/rtw_ap.c b/core/rtw_ap.c
+index d4119f9..7a3ef4e 100644
+--- a/core/rtw_ap.c
++++ b/core/rtw_ap.c
+@@ -3852,6 +3852,10 @@ u8 ap_free_sta(_adapter *padapter, struct sta_info *psta, bool active, u16 reaso
+ 	if (!psta)
+ 		return beacon_updated;
+ 
++	/* danpungwifi: no delba/deauth frames for a stopped or removed device */
++	if (active == _TRUE && RTW_CANNOT_RUN(padapter))
++		active = _FALSE;
++
+ 	if (active == _TRUE) {
+ #ifdef CONFIG_80211N_HT
+ 		/* tear down Rx AMPDU */
+diff --git a/core/rtw_cmd.c b/core/rtw_cmd.c
+index ca737ac..84385ba 100644
+--- a/core/rtw_cmd.c
++++ b/core/rtw_cmd.c
+@@ -397,6 +397,15 @@ int rtw_cmd_filter(struct cmd_priv *pcmdpriv, struct cmd_obj *cmd_obj)
+ 	u8 bAllow = _TRUE; /* hw_init_completed is _FALSE in the case of MAC loopback*/
+ #endif
+ 
++	/*
++	 * danpungwifi: once the device is gone the command thread drops every queued
++	 * command without running it. Refuse new ones here instead, so callers that
++	 * wait for an ack (RTW_CMDF_WAIT_ACK) return at once rather than sleeping
++	 * until the thread notices and drains its queue.
++	 */
++	if (rtw_is_surprise_removed(pcmdpriv->padapter))
++		return _FAIL;
++
+ #ifdef SUPPORT_HW_RFOFF_DETECTED
+ 	/* To decide allow or not */
+ 	if ((adapter_to_pwrctl(pcmdpriv->padapter)->bHWPwrPindetect)
+diff --git a/include/drv_types.h b/include/drv_types.h
+index 7484f95..51d415c 100644
+--- a/include/drv_types.h
++++ b/include/drv_types.h
+@@ -1393,6 +1393,7 @@ struct dvobj_priv {
+ #ifdef PLATFORM_LINUX
+ 	struct usb_interface *pusbintf;
+ 	struct usb_device *pusbdev;
++	u8 usbfs_hidden; /* danpungwifi: we set RTW_USBFS_HIDE_BIT in pusbdev's devt */
+ #endif/* PLATFORM_LINUX */
+ 
+ #ifdef PLATFORM_FREEBSD
+diff --git a/os_dep/linux/ioctl_cfg80211.c b/os_dep/linux/ioctl_cfg80211.c
+index b461fc0..2acf3ce 100644
+--- a/os_dep/linux/ioctl_cfg80211.c
++++ b/os_dep/linux/ioctl_cfg80211.c
+@@ -1255,7 +1255,13 @@ void rtw_cfg80211_indicate_disconnect(_adapter *padapter, u16 reason, u8 locally
+ 
+ 	_enter_critical_bh(&pwdev_priv->connect_req_lock, &irqL);
+ 
+-	if (padapter->ndev_unregistering || !rtw_wdev_not_indic_disco(pwdev_priv)) {
++	/*
++	 * danpungwifi: nothing to tell cfg80211 once the netdev is unregistered (the
++	 * remove path disassociates after that). Its event would be queued on a
++	 * wiphy that is freed right after.
++	 */
++	if (padapter->registered
++		&& (padapter->ndev_unregistering || !rtw_wdev_not_indic_disco(pwdev_priv))) {
+ 		#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 11, 0) || defined(COMPAT_KERNEL_RELEASE)
+ 		RTW_INFO("pwdev->sme_state(b)=%d\n", pwdev->sme_state);
+ 
+@@ -2812,8 +2818,14 @@ void rtw_cfg80211_indicate_scan_done(_adapter *adapter, bool aborted)
+ 		RTW_INFO("%s with scan req\n", __FUNCTION__);
+ 		#endif
+ 
++		/*
++		 * danpungwifi: after the netdev is unregistered cfg80211 has already freed
++		 * any request it still had for it; only forget our pointer.
++		 */
++		if (!adapter->registered)
++			RTW_INFO("%s: netdev unregistered, dropping scan request\n", __func__);
+ 		/* avoid WARN_ON(request != wiphy_to_dev(request->wiphy)->scan_req); */
+-		if (pwdev_priv->scan_request->wiphy != pwdev_priv->rtw_wdev->wiphy)
++		else if (pwdev_priv->scan_request->wiphy != pwdev_priv->rtw_wdev->wiphy)
+ 			RTW_INFO("error wiphy compare\n");
+ 		else
+ #if (KERNEL_VERSION(4, 8, 0) <= LINUX_VERSION_CODE)
+@@ -5181,6 +5193,10 @@ void rtw_cfg80211_indicate_sta_disassoc(_adapter *padapter, const u8 *da, unsign
+ 
+ 	RTW_INFO(FUNC_ADPT_FMT"\n", FUNC_ADPT_ARG(padapter));
+ 
++	/* danpungwifi: stations freed after the netdev is unregistered have no listener */
++	if (!padapter->registered)
++		return;
++
+ #if defined(RTW_USE_CFG80211_STA_EVENT) || defined(COMPAT_KERNEL_RELEASE)
+ 	cfg80211_del_sta(ndev, da, GFP_ATOMIC);
+ #else /* defined(RTW_USE_CFG80211_STA_EVENT) */
+@@ -5451,6 +5467,14 @@ static int cfg80211_rtw_stop_ap(struct wiphy *wiphy, struct net_device *ndev)
+ 
+ 	RTW_INFO(FUNC_NDEV_FMT"\n", FUNC_NDEV_ARG(ndev));
+ 
++	/*
++	 * danpungwifi: cfg80211 calls this from NETDEV_GOING_DOWN while the remove path
++	 * unregisters the netdev. With the device gone there is nothing to stop in
++	 * hardware; the driver's AP state is freed by free_mlme_ap_info() later.
++	 */
++	if (rtw_is_surprise_removed(adapter))
++		return 0;
++
+ 	rtw_stop_ap_cmd(adapter, RTW_CMDF_WAIT_ACK);
+ 	return 0;
+ }
+diff --git a/os_dep/linux/os_intfs.c b/os_dep/linux/os_intfs.c
+index 45c9328..3e98036 100644
+--- a/os_dep/linux/os_intfs.c
++++ b/os_dep/linux/os_intfs.c
+@@ -2057,14 +2057,21 @@ static void rtw_ethtool_get_drvinfo(struct net_device *dev, struct ethtool_drvin
+ 	struct wireless_dev *wdev = NULL;
+ 	_adapter *padapter = NULL;
+ 	HAL_DATA_TYPE *hal_data = NULL;
++	/*
++	 * Danpung-Only-WiFidriver: the stock netd on Gen5W asks ETHTOOL_GDRVINFO on
++	 * wlan0. The wiphy parent device (or its driver) can be NULL here and the
++	 * original code dereferenced it unconditionally (kernel oops). Every
++	 * pointer is checked now.
++	 */
++	struct device *parent = NULL;
++	const char *driver_name = "rtl8812au";
+ 
+ 	wdev = dev->ieee80211_ptr;
+-	if (wdev) {
+-		strlcpy(info->driver, wiphy_dev(wdev->wiphy)->driver->name,
+-			sizeof(info->driver));
+-	} else {
+-		strlcpy(info->driver, "N/A", sizeof(info->driver));
+-	}
++	if (wdev && wdev->wiphy)
++		parent = wiphy_dev(wdev->wiphy);
++	if (parent && parent->driver && parent->driver->name)
++		driver_name = parent->driver->name;
++	strlcpy(info->driver, driver_name, sizeof(info->driver));
+ 
+ 	strlcpy(info->version, DRIVERVERSION, sizeof(info->version));
+ 
+@@ -2080,8 +2087,10 @@ static void rtw_ethtool_get_drvinfo(struct net_device *dev, struct ethtool_drvin
+ 		strlcpy(info->fw_version, "N/A", sizeof(info->fw_version));
+ 	}
+ 
+-	strlcpy(info->bus_info, dev_name(wiphy_dev(wdev->wiphy)),
+-		sizeof(info->bus_info));
++	if (parent)
++		strlcpy(info->bus_info, dev_name(parent), sizeof(info->bus_info));
++	else
++		strlcpy(info->bus_info, "usb", sizeof(info->bus_info));
+ }
+ 
+ static const char rtw_ethtool_gstrings_sta_stats[][ETH_GSTRING_LEN] = {
+@@ -3367,6 +3376,8 @@ static int netdev_vir_if_close(struct net_device *pnetdev)
+ #ifdef CONFIG_IOCTL_CFG80211
+ 	rtw_scan_abort(padapter);
+ 	rtw_cfg80211_wait_scan_req_empty(padapter, 200);
++	/* danpungwifi: see netdev_close() */
++	rtw_cfg80211_indicate_scan_done(padapter, _TRUE);
+ 	adapter_wdev_data(padapter)->bandroid_scan = _FALSE;
+ #endif
+ 
+@@ -4149,6 +4160,15 @@ int netdev_open(struct net_device *pnetdev)
+ 		return 0;
+ 	}
+ 
++	/* danpungwifi: do not open while the device is being removed or is
++	 * already unplugged; _netdev_open() clears the removed flags and would run
++	 * hal_init against a device that is gone. */
++#ifdef CONFIG_USB_HCI
++	if (adapter_to_dvobj(padapter)->processing_dev_remove == _TRUE
++	    || interface_to_usbdev(adapter_to_dvobj(padapter)->pusbintf)->state == USB_STATE_NOTATTACHED)
++		return -ENODEV;
++#endif
++
+ 	_enter_critical_mutex(&(adapter_to_dvobj(padapter)->hw_init_mutex), NULL);
+ #ifdef CONFIG_NEW_NETDEV_HDL
+ 	ret = _netdev_open(pnetdev);
+@@ -4453,6 +4473,12 @@ static int netdev_close(struct net_device *pnetdev)
+ 	rtw_scan_abort(padapter); /* stop scanning process before wifi is going to down */
+ #ifdef CONFIG_IOCTL_CFG80211
+ 	rtw_cfg80211_wait_scan_req_empty(padapter, 200);
++	/*
++	 * danpungwifi: both waits above give up at once when the device is gone (and
++	 * after 200 ms otherwise). A scan request still held here would be freed by
++	 * cfg80211 at NETDEV_DOWN while we keep a pointer to it; finish it now.
++	 */
++	rtw_cfg80211_indicate_scan_done(padapter, _TRUE);
+ 	adapter_wdev_data(padapter)->bandroid_scan = _FALSE;
+ 	/* padapter->rtw_wdev->iftype = NL80211_IFTYPE_MONITOR; */ /* set this at the end */
+ #endif /* CONFIG_IOCTL_CFG80211 */
+@@ -4842,7 +4868,10 @@ void rtw_dev_unload(PADAPTER padapter)
+ 		}
+ 		
+ 		/* check the status of IPS */
+-		if (rtw_hal_check_ips_status(padapter) == _TRUE || pwrctl->rf_pwrstate == rf_off) { /* check HW status and SW state */
++		/* danpungwifi: rtw_hal_check_ips_status() reads registers; skip it when the device is gone */
++		if (rtw_is_surprise_removed(padapter))
++			RTW_PRINT("%s: device removed\n", __func__);
++		else if (rtw_hal_check_ips_status(padapter) == _TRUE || pwrctl->rf_pwrstate == rf_off) { /* check HW status and SW state */
+ 			RTW_PRINT("%s: driver in IPS-FWLPS\n", __func__);
+ 			pdbgpriv->dbg_dev_unload_inIPS_cnt++;
+ 		} else
+diff --git a/os_dep/linux/usb_intf.c b/os_dep/linux/usb_intf.c
+index 99288c1..7094389 100644
+--- a/os_dep/linux/usb_intf.c
++++ b/os_dep/linux/usb_intf.c
+@@ -42,6 +42,55 @@ static int rtw_resume(struct usb_interface *intf);
+ static int rtw_drv_init(struct usb_interface *pusb_intf, const struct usb_device_id *pdid);
+ static void rtw_dev_remove(struct usb_interface *pusb_intf);
+ 
++/*
++ * danpungwifi: keep usbfs away from a dongle this driver owns.
++ *
++ * The head unit's stock Android Auto service opens every new USB device through
++ * usbfs (/dev/bus/usb/BBB/DDD) and sends it Android Open Accessory vendor requests
++ * (51, 52, 53). usbdev_open() in drivers/usb/core/devio.c finds the usb_device by
++ * comparing each device's dev.devt with the node's i_rdev (usbdev_lookup_by_devt).
++ * While RTW_USBFS_HIDE_BIT is set in our device's devt nothing matches, so the open
++ * fails with -ENODEV before any request can be sent.
++ *
++ * - The bit is bit 19 of the minor (MINORBITS is 20). usbfs minors are
++ *   (bus - 1) * 128 + (devnum - 1) < 8192, so no real node has it, and MAJOR()
++ *   stays USB_DEVICE_MAJOR.
++ * - devt must be back to normal before device_del() of the usb_device, which
++ *   removes /sys/dev/char/<major>:<minor> by the current devt. On unplug,
++ *   usb_disconnect() calls usb_disable_device() (which unbinds us) before
++ *   device_del(); rmmod and sysfs unbind also go through rtw_dev_remove(). The bit
++ *   is cleared first thing there, and on every probe failure.
++ * - An fd opened before probe set the bit stays usable; that is why the daemon
++ *   loads this module before Android starts its USB host service.
++ */
++#define RTW_USBFS_HIDE_BIT	0x00080000
++
++static int rtw_usbfs_block = 1;
++module_param(rtw_usbfs_block, int, 0644);
++MODULE_PARM_DESC(rtw_usbfs_block, "Refuse usbfs opens of a bound dongle (blocks AOA probing): 0 off, 1 on");
++
++static u8 rtw_usbfs_hide(struct usb_interface *intf)
++{
++	struct usb_device *udev = interface_to_usbdev(intf);
++
++	if (!rtw_usbfs_block)
++		return _FALSE;
++	if (MAJOR(udev->dev.devt) != USB_DEVICE_MAJOR || (udev->dev.devt & RTW_USBFS_HIDE_BIT))
++		return _FALSE;
++
++	udev->dev.devt |= RTW_USBFS_HIDE_BIT;
++	dev_info(&intf->dev, "usbfs access to this device blocked while bound\n");
++	return _TRUE;
++}
++
++static void rtw_usbfs_unhide(struct usb_interface *intf)
++{
++	struct usb_device *udev = interface_to_usbdev(intf);
++
++	udev->dev.devt &= ~RTW_USBFS_HIDE_BIT;
++	dev_info(&intf->dev, "usbfs access to this device restored\n");
++}
++
+ static void rtw_dev_shutdown(struct device *dev)
+ {
+ 	struct usb_interface *usb_intf = container_of(dev, struct usb_interface, dev);
+@@ -833,6 +882,15 @@ static void usb_intf_stop(_adapter *padapter)
+ 	/* cancel out irp */
+ 	rtw_write_port_cancel(padapter);
+ 
++	/*
++	 * danpungwifi: the URB completions above may have scheduled the rx and tx
++	 * tasklets. Wait for them here: with the URBs dead nothing schedules them
++	 * again, and on the remove path the memory they use is freed soon after.
++	 * Upstream never kills them. This function sleeps already (usb_kill_urb).
++	 */
++	tasklet_kill(&padapter->recvpriv.recv_tasklet);
++	tasklet_kill(&padapter->xmitpriv.xmit_tasklet);
++
+ 	/* todo:cancel other irps */
+ 
+ 	hal->usb_intf_start = _FALSE;
+@@ -1234,6 +1292,11 @@ static void rtw_usb_primary_adapter_deinit(_adapter *padapter)
+ 
+ 	rtw_dev_unload(padapter);
+ 
++	/* danpungwifi: URB completions re-arm these tasklets even on error;
++	 * make sure they are finished before the adapter is freed. */
++	tasklet_kill(&padapter->recvpriv.recv_tasklet);
++	tasklet_kill(&padapter->xmitpriv.xmit_tasklet);
++
+ 	RTW_INFO("+r871xu_dev_remove, hw_init_completed=%d\n", rtw_get_hw_init_completed(padapter));
+ 
+ #ifdef CONFIG_BT_COEXIST
+@@ -1272,12 +1335,16 @@ static int rtw_drv_init(struct usb_interface *pusb_intf, const struct usb_device
+ 	_adapter *padapter = NULL;
+ 	int status = _FAIL;
+ 	struct dvobj_priv *dvobj;
++	u8 usbfs_hidden;
+ #ifdef CONFIG_CONCURRENT_MODE
+ 	int i;
+ #endif
+ 
+ 	/* RTW_INFO("+rtw_drv_init\n"); */
+ 
++	/* danpungwifi: first, so the window in which usbfs can still open the device is short */
++	usbfs_hidden = rtw_usbfs_hide(pusb_intf);
++
+ 	/* step 0. */
+ 	process_spec_devid(pdid);
+ 
+@@ -1286,6 +1353,7 @@ static int rtw_drv_init(struct usb_interface *pusb_intf, const struct usb_device
+ 	if (dvobj == NULL) {
+ 		goto exit;
+ 	}
++	dvobj->usbfs_hidden = usbfs_hidden;
+ 
+ 	padapter = rtw_usb_primary_adapter_init(dvobj, pusb_intf);
+ 	if (padapter == NULL) {
+@@ -1352,6 +1420,8 @@ free_dvobj:
+ 	if (status != _SUCCESS)
+ 		usb_dvobj_deinit(pusb_intf);
+ exit:
++	if (status != _SUCCESS && usbfs_hidden)
++		rtw_usbfs_unhide(pusb_intf);
+ 	return status == _SUCCESS ? 0 : -ENODEV;
+ }
+ 
+@@ -1369,8 +1439,26 @@ static void rtw_dev_remove(struct usb_interface *pusb_intf)
+ 
+ 	RTW_INFO("+rtw_dev_remove\n");
+ 
++	/* danpungwifi: undo the usbfs block before anything on the way out can fail */
++	if (dvobj->usbfs_hidden) {
++		dvobj->usbfs_hidden = _FALSE;
++		rtw_usbfs_unhide(pusb_intf);
++	}
++
+ 	dvobj->processing_dev_remove = _TRUE;
+ 
++	/*
++	 * danpungwifi: on a surprise unplug the usb core has marked the device
++	 * NOTATTACHED before unbinding us. Upstream only sets bSurpriseRemoved after
++	 * the netdevs are closed and unregistered, so close, cfg80211 stop_ap and
++	 * disconnect still queue commands, wait for acks and try register I/O on a
++	 * device that is gone. Set it now; those paths check it.
++	 */
++	if (dvobj->pusbdev->state == USB_STATE_NOTATTACHED) {
++		dev_info(&pusb_intf->dev, "surprise removal, skipping hardware shutdown\n");
++		rtw_set_surprise_removed(padapter);
++	}
++
+ 	/* TODO: use rtw_os_ndevs_deinit instead at the first stage of driver's dev deinit function */
+ 	rtw_os_ndevs_unregister(dvobj);
+ 
+@@ -1389,7 +1477,8 @@ static void rtw_dev_remove(struct usb_interface *pusb_intf)
+ 	rtw_unregister_early_suspend(pwrctl);
+ #endif
+ 
+-	if (GET_HAL_DATA(padapter)->bFWReady == _TRUE) {
++	/* danpungwifi: leaving power save talks to the firmware; pointless once it is gone */
++	if (GET_HAL_DATA(padapter)->bFWReady == _TRUE && !rtw_is_surprise_removed(padapter)) {
+ 		rtw_pm_set_ips(padapter, IPS_NONE);
+ 		rtw_pm_set_lps(padapter, PS_MODE_ACTIVE);
+ 
+diff --git a/os_dep/linux/usb_ops_linux.c b/os_dep/linux/usb_ops_linux.c
+index a1cea6a..6155c28 100644
+--- a/os_dep/linux/usb_ops_linux.c
++++ b/os_dep/linux/usb_ops_linux.c
+@@ -166,6 +166,13 @@ int usbctrl_vendorreq(struct intf_hdl *pintfhdl, u8 request, u16 value, u16 inde
+ 		if ((value >= FW_START_ADDRESS) || status == len)
+ 			break;
+ 
++		/*
++		 * danpungwifi: once a failure has marked the device removed, retrying
++		 * only adds up to MAX_USBCTRL_VENDORREQ_TIMES timeouts per register
++		 * access on the remove path.
++		 */
++		if (RTW_CANNOT_IO(padapter))
++			break;
+ 	}
+ 
+ #if (defined(CONFIG_RTL8822B) || defined(CONFIG_RTL8821C)) || defined(CONFIG_RTL8822C)
+@@ -180,7 +187,8 @@ int usbctrl_vendorreq(struct intf_hdl *pintfhdl, u8 request, u16 value, u16 inde
+ 		current_reg_sec = REG_LOCAL_SEC;
+ 	}
+ 
+-	if (current_reg_sec == REG_ON_SEC) {
++	/* danpungwifi: no follow-up write to a device that is gone */
++	if (current_reg_sec == REG_ON_SEC && !RTW_CANNOT_IO(padapter)) {
+ 		unsigned int t_pipe = usb_sndctrlpipe(udev, 0);/* write_out */
+ 		u8 t_reqtype =  REALTEK_USB_VENQT_WRITE;
+ 		u8 t_len = 1;
+@@ -556,10 +564,13 @@ check_completion:
+ 
+ 	rtw_free_xmitbuf(pxmitpriv, pxmitbuf);
+ 
+-	/* if(rtw_txframes_pending(padapter))	 */
+-	{
++	/*
++	 * danpungwifi: do not re-arm the tx tasklet once tx is stopped or the device is
++	 * gone. It would only find RTW_CANNOT_TX and return, and on the remove path
++	 * it may otherwise run after the adapter is freed.
++	 */
++	if (!RTW_CANNOT_TX(padapter))
+ 		tasklet_hi_schedule(&pxmitpriv->xmit_tasklet);
+-	}
+ 
+ 
+ }
+@@ -745,6 +756,34 @@ void usb_init_recvbuf(_adapter *padapter, struct recv_buf *precvbuf)
+ 
+ int recvbuf2recvframe(PADAPTER padapter, void *ptr);
+ 
++/* danpungwifi: rxloop - an rx URB error is resubmitted at once from the
++ * completion (softirq). Allow at most 200 such resubmits per second, and stop
++ * when the device is below CONFIGURED (unplugged / being reset; SUSPENDED is
++ * above and does not stop). Otherwise a dying device can keep the CPU in a
++ * resubmit loop until the soft-lockup detector panics the head unit. */
++static int kp_rx_err_stop(_adapter *padapter, struct urb *purb)
++{
++	static unsigned long kp_win;
++	static int kp_cnt;
++	static int kp_said;
++
++	if (purb->dev == NULL || purb->dev->state < USB_STATE_CONFIGURED)
++		goto stop;
++	if (kp_cnt == 0 || time_after(jiffies, kp_win + HZ)) {
++		kp_win = jiffies;
++		kp_cnt = 0;
++	}
++	if (++kp_cnt <= 200)
++		return 0;
++stop:
++	if (kp_said < 3) {
++		kp_said++;
++		printk(KERN_INFO "kp-protect: rx error loop stopped\n");
++	}
++	rtw_set_drv_stopped(padapter);
++	return 1;
++}
++
+ #ifdef CONFIG_USE_USB_BUFFER_ALLOC_RX
+ void usb_recv_tasklet(void *priv)
+ {
+@@ -823,6 +862,8 @@ void usb_read_port_complete(struct urb *purb, struct pt_regs *regs)
+ 				pHalData->srestpriv.Wifi_Error_Status = USB_READ_PORT_FAIL;
+ 			}
+ 			#endif
++			if (kp_rx_err_stop(padapter, purb)) /* danpungwifi: rxloop */
++				break;
+ 			rtw_read_port(padapter, precvpriv->ff_hwaddr, 0, (unsigned char *)precvbuf);
+ 			break;
+ 		case -EINPROGRESS:
+@@ -982,6 +1023,8 @@ void usb_read_port_complete(struct urb *purb, struct pt_regs *regs)
+ 				pHalData->srestpriv.Wifi_Error_Status = USB_READ_PORT_FAIL;
+ 			}
+ 			#endif
++			if (kp_rx_err_stop(padapter, purb)) /* danpungwifi: rxloop */
++				break;
+ 			rtw_read_port(padapter, precvpriv->ff_hwaddr, 0, (unsigned char *)precvbuf);
+ 			break;
+ 		case -EINPROGRESS:
+diff --git a/os_dep/linux/xmit_linux.c b/os_dep/linux/xmit_linux.c
+index efe11c9..4a311f0 100644
+--- a/os_dep/linux/xmit_linux.c
++++ b/os_dep/linux/xmit_linux.c
+@@ -288,6 +288,10 @@ void rtw_os_xmit_schedule(_adapter *padapter)
+ 	if (!padapter)
+ 		return;
+ 
++	/* danpungwifi: same rule as usb_write_port_complete(): no tasklet for a stopped or removed device */
++	if (RTW_CANNOT_TX(padapter))
++		return;
++
+ 	pxmitpriv = &padapter->xmitpriv;
+ 
+ 	_enter_critical_bh(&pxmitpriv->lock, &irqL);

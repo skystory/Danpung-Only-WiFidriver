@@ -1,0 +1,72 @@
+Danpung-Only-WiFidriver (단풍전용와이파이드라이버) — 1.2.0부터, rtl8851bu (fofajardo 소스 + 공개된 GPL-2.0 차량용 패치) 위에 적용.
+rtw_ethtool_get_drvinfo: wiphy 부모 장치·드라이버가 NULL 일 때의 NULL 참조 방지. GPL-2.0.
+--- a/os_dep/linux/os_intfs.c
++++ b/os_dep/linux/os_intfs.c
+@@ -516,51 +516,26 @@
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 7, 8))
+ static void rtw_ethtool_get_drvinfo(struct net_device *dev, struct ethtool_drvinfo *info)
+ {
+-	struct wireless_dev *wdev = NULL;
+-	_adapter *padapter = NULL;
++	/*
++	 * Danpung-Only-WiFidriver (단풍전용와이파이드라이버): the stock netd/wl path on Gen5W asks ETHTOOL_GDRVINFO on wlan0.
++	 * The wiphy parent device (or its driver) can be NULL here, and the original code
++	 * dereferenced it unconditionally (kernel oops). Every pointer is checked now.
++	 */
++	struct wireless_dev *wdev = dev ? dev->ieee80211_ptr : NULL;
++	struct device *parent = (wdev && wdev->wiphy) ? wiphy_dev(wdev->wiphy) : NULL;
++	const char *driver_name = "rtl8851bu";
+ 
+-	wdev = dev->ieee80211_ptr;
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0))
+-	if (wdev) {
+-		strscpy(info->driver, wiphy_dev(wdev->wiphy)->driver->name,
+-			sizeof(info->driver));
+-	} else {
+-		strscpy(info->driver, "N/A", sizeof(info->driver));
+-	}
+-
+-	strscpy(info->version, DRIVERVERSION, sizeof(info->version));
+-#else
+-	if (wdev) {
+-		strlcpy(info->driver, wiphy_dev(wdev->wiphy)->driver->name,
+-			sizeof(info->driver));
+-	} else {
+-		strlcpy(info->driver, "N/A", sizeof(info->driver));
+-	}
++	if (parent && parent->driver && parent->driver->name)
++		driver_name = parent->driver->name;
+ 
++	strlcpy(info->driver, driver_name, sizeof(info->driver));
+ 	strlcpy(info->version, DRIVERVERSION, sizeof(info->version));
+-#endif
+-
+-
+-	padapter = (_adapter *)rtw_netdev_priv(dev);
++	strlcpy(info->fw_version, "N/A", sizeof(info->fw_version));
+ 
+-
+-	/*GEORGIA_TODO_FIXIT*/
+-	#if 0
+-	HAL_DATA_TYPE *hal_data = NULL;
+-	if (padapter) {
+-		hal_data = GET_PHL_COM(padapter);
+-	}
+-	if (hal_data) {
+-		scnprintf(info->fw_version, sizeof(info->fw_version), "%d.%d",
+-			  hal_data->firmware_version, hal_data->firmware_sub_version);
+-	} else
+-	#endif
+-	{
+-		strscpy(info->fw_version, "N/A", sizeof(info->fw_version));
+-	}
+-
+-	strscpy(info->bus_info, dev_name(wiphy_dev(wdev->wiphy)),
+-		sizeof(info->bus_info));
++	if (parent)
++		strlcpy(info->bus_info, dev_name(parent), sizeof(info->bus_info));
++	else
++		strlcpy(info->bus_info, "usb", sizeof(info->bus_info));
+ }
+ 
+ static const char rtw_ethtool_gstrings_sta_stats[][ETH_GSTRING_LEN] = {

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 단풍전용와이파이드라이버 상태 화면: NEMESIS '런처' 버튼이 am start 로 MainActivity 를 띄운다 -->
+<!-- versionName 은 패키지 package-version 과 맞춘다(상태 화면이 다르면 알림), versionCode 도 릴리스마다 올린다 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.skystory.danpungwifi"
+    android:versionCode="271"
+    android:versionName="2.7.1">
+
+    <uses-sdk android:minSdkVersion="19" android:targetSdkVersion="19" />
+
+    <application
+        android:label="@string/app_name"
+        android:icon="@drawable/ic_launcher"
+        android:allowBackup="false"
+        android:theme="@android:style/Theme.Holo.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|locale|fontScale|layoutDirection"
+            android:launchMode="singleTask" />
+    </application>
+</manifest>

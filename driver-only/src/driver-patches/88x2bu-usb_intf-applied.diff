@@ -1,0 +1,151 @@
+--- a/os_dep/linux/usb_intf.c
++++ b/os_dep/linux/usb_intf.c
+@@ -42,6 +42,55 @@
+ static int rtw_drv_init(struct usb_interface *pusb_intf, const struct usb_device_id *pdid);
+ static void rtw_dev_remove(struct usb_interface *pusb_intf);
+ 
++/*
++ * danpungwifi: keep usbfs away from a dongle this driver owns.
++ *
++ * The head unit's stock Android Auto service opens every new USB device through
++ * usbfs (/dev/bus/usb/BBB/DDD) and sends it Android Open Accessory vendor requests
++ * (51, 52, 53). usbdev_open() in drivers/usb/core/devio.c finds the usb_device by
++ * comparing each device's dev.devt with the node's i_rdev (usbdev_lookup_by_devt).
++ * While RTW_USBFS_HIDE_BIT is set in our device's devt nothing matches, so the open
++ * fails with -ENODEV before any request can be sent.
++ *
++ * - The bit is bit 19 of the minor (MINORBITS is 20). usbfs minors are
++ *   (bus - 1) * 128 + (devnum - 1) < 8192, so no real node has it, and MAJOR()
++ *   stays USB_DEVICE_MAJOR.
++ * - devt must be back to normal before device_del() of the usb_device, which
++ *   removes /sys/dev/char/<major>:<minor> by the current devt. On unplug,
++ *   usb_disconnect() calls usb_disable_device() (which unbinds us) before
++ *   device_del(); rmmod and sysfs unbind also go through rtw_dev_remove(). The bit
++ *   is cleared first thing there, and on every probe failure.
++ * - An fd opened before probe set the bit stays usable; that is why the daemon
++ *   loads this module before Android starts its USB host service.
++ */
++#define RTW_USBFS_HIDE_BIT	0x00080000
++
++static int rtw_usbfs_block = 1;
++module_param(rtw_usbfs_block, int, 0644);
++MODULE_PARM_DESC(rtw_usbfs_block, "Refuse usbfs opens of a bound dongle (blocks AOA probing): 0 off, 1 on");
++
++static u8 rtw_usbfs_hide(struct usb_interface *intf)
++{
++	struct usb_device *udev = interface_to_usbdev(intf);
++
++	if (!rtw_usbfs_block)
++		return _FALSE;
++	if (MAJOR(udev->dev.devt) != USB_DEVICE_MAJOR || (udev->dev.devt & RTW_USBFS_HIDE_BIT))
++		return _FALSE;
++
++	udev->dev.devt |= RTW_USBFS_HIDE_BIT;
++	dev_info(&intf->dev, "usbfs access to this device blocked while bound\n");
++	return _TRUE;
++}
++
++static void rtw_usbfs_unhide(struct usb_interface *intf)
++{
++	struct usb_device *udev = interface_to_usbdev(intf);
++
++	udev->dev.devt &= ~RTW_USBFS_HIDE_BIT;
++	dev_info(&intf->dev, "usbfs access to this device restored\n");
++}
++
+ static void rtw_dev_shutdown(struct device *dev)
+ {
+ 	struct usb_interface *usb_intf = container_of(dev, struct usb_interface, dev);
+@@ -816,6 +865,15 @@
+ 	/* cancel out irp */
+ 	rtw_write_port_cancel(padapter);
+ 
++	/*
++	 * danpungwifi: the URB completions above may have scheduled the rx and tx
++	 * tasklets. Wait for them here: with the URBs dead nothing schedules them
++	 * again, and on the remove path the memory they use is freed soon after.
++	 * Upstream never kills them. This function sleeps already (usb_kill_urb).
++	 */
++	tasklet_kill(&padapter->recvpriv.recv_tasklet);
++	tasklet_kill(&padapter->xmitpriv.xmit_tasklet);
++
+ 	/* todo:cancel other irps */
+ 
+ 	hal->usb_intf_start = _FALSE;
+@@ -1472,6 +1530,7 @@
+ 	_adapter *padapter = NULL;
+ 	int status = _FAIL;
+ 	struct dvobj_priv *dvobj;
++	u8 usbfs_hidden;
+ 	int kp_step = 0; /* kp-protect: probe 실패 단계 */
+ #ifdef CONFIG_CONCURRENT_MODE
+ 	int i;
+@@ -1480,6 +1539,9 @@
+ 	/* RTW_INFO("+rtw_drv_init\n"); */
+ 	printk(KERN_INFO "kp-protect: probe start if=%d\n", pusb_intf->cur_altsetting->desc.bInterfaceNumber);
+ 
++	/* danpungwifi (GPL-2.0): first, so the window in which usbfs can still open the device is short */
++	usbfs_hidden = rtw_usbfs_hide(pusb_intf);
++
+ 	/* step 0. */
+ 	process_spec_devid(pdid);
+ 
+@@ -1489,6 +1551,7 @@
+ 		kp_step = 1;
+ 		goto exit;
+ 	}
++	dvobj->usbfs_hidden = usbfs_hidden;
+ 
+ 	padapter = rtw_usb_primary_adapter_init(dvobj, pusb_intf);
+ 	if (padapter == NULL) {
+@@ -1561,6 +1624,8 @@
+ 	if (status != _SUCCESS)
+ 		usb_dvobj_deinit(pusb_intf);
+ exit:
++	if (status != _SUCCESS && usbfs_hidden)
++		rtw_usbfs_unhide(pusb_intf);
+ 	printk(KERN_INFO "kp-protect: probe ret=%d step=%d\n", status == _SUCCESS ? 0 : -ENODEV, kp_step);
+ 	return status == _SUCCESS ? 0 : -ENODEV;
+ }
+@@ -1579,6 +1644,12 @@
+ 
+ 	RTW_INFO("+rtw_dev_remove\n");
+ 
++	/* danpungwifi: undo the usbfs block before anything on the way out can fail */
++	if (dvobj->usbfs_hidden) {
++		dvobj->usbfs_hidden = _FALSE;
++		rtw_usbfs_unhide(pusb_intf);
++	}
++
+ 	dvobj->processing_dev_remove = _TRUE;
+ 
+ 	/* kp-protect: unplug - USB 장치가 이미 떨어졌으면 내리기 전에 뽑힘 표시를 세워 사라진 장치에 요청을 보내지 않는다.
+@@ -1587,6 +1658,18 @@
+ 	if (interface_to_usbdev(pusb_intf)->state == USB_STATE_NOTATTACHED)
+ 		rtw_set_surprise_removed(padapter);
+ 
++	/*
++	 * danpungwifi: on a surprise unplug the usb core has marked the device
++	 * NOTATTACHED before unbinding us. Upstream only sets bSurpriseRemoved after
++	 * the netdevs are closed and unregistered, so close, cfg80211 stop_ap and
++	 * disconnect still queue commands, wait for acks and try register I/O on a
++	 * device that is gone. Set it now; those paths check it.
++	 */
++	if (dvobj->pusbdev->state == USB_STATE_NOTATTACHED) {
++		dev_info(&pusb_intf->dev, "surprise removal, skipping hardware shutdown\n");
++		rtw_set_surprise_removed(padapter);
++	}
++
+ 	/* TODO: use rtw_os_ndevs_deinit instead at the first stage of driver's dev deinit function */
+ 	rtw_os_ndevs_unregister(dvobj);
+ 	printk(KERN_INFO "kp-protect: dev_remove ndev gone\n");
+@@ -1606,7 +1689,8 @@
+ 	rtw_unregister_early_suspend(pwrctl);
+ #endif
+ 
+-	if (GET_HAL_DATA(padapter)->bFWReady == _TRUE) {
++	/* danpungwifi: leaving power save talks to the firmware; pointless once it is gone */
++	if (GET_HAL_DATA(padapter)->bFWReady == _TRUE && !rtw_is_surprise_removed(padapter)) {
+ 		rtw_pm_set_ips(padapter, IPS_NONE);
+ 		rtw_pm_set_lps(padapter, PS_MODE_ACTIVE);
+ 

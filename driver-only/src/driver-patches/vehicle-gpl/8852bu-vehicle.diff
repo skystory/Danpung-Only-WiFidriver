@@ -1,0 +1,309 @@
+diff --git a/Makefile b/Makefile
+index 675b527..6484d8e 100644
+--- a/Makefile
++++ b/Makefile
+@@ -871,9 +871,14 @@ EXTRA_CFLAGS += -I$(src)/platform
+ #_PLATFORM_FILES := platform/platform_ops.o
+ OBJS += $(_PLATFORM_FILES)
+ 
+-KER_MAJOR_6 := $(shell echo `MAKEFLAGS= $(MAKE) -s -C $(KSRC) kernelversion 2>/dev/null | cut -d. -f1` \>= 6 | bc -l)
+-KER_MAJOR_7 := $(shell echo `MAKEFLAGS= $(MAKE) -s -C $(KSRC) kernelversion 2>/dev/null | cut -d. -f1` \>= 7 | bc -l)
+-KER_MINOR_13 := $(shell echo `MAKEFLAGS= $(MAKE) -s -C $(KSRC) kernelversion 2>/dev/null | cut -d. -f2` \>= 13 | bc -l)
++# vehicle build: read the kernel version from $(KSRC)/include/config/kernel.release
++# instead of running make inside the (read-only) kernel tree
++_KSRC_REL := $(shell cat $(KSRC)/include/config/kernel.release 2>/dev/null)
++_KSRC_MAJ := $(firstword $(subst ., ,$(_KSRC_REL)) 0)
++_KSRC_MIN := $(word 2,$(subst ., ,$(_KSRC_REL)) 0 0)
++KER_MAJOR_6 := $(shell [ "$(_KSRC_MAJ)" -ge 6 ] 2>/dev/null && echo 1 || echo 0)
++KER_MAJOR_7 := $(shell [ "$(_KSRC_MAJ)" -ge 7 ] 2>/dev/null && echo 1 || echo 0)
++KER_MINOR_13 := $(shell [ "$(_KSRC_MIN)" -ge 13 ] 2>/dev/null && echo 1 || echo 0)
+ ifeq ($(KER_MAJOR_7), 1)
+ export KBUILD_ABS_SRCTREE := 1
+ else ifeq ($(KER_MAJOR_6), 1)
+@@ -922,7 +927,7 @@ endif
+ 
+ include $(src)/phl/phl.mk
+ 
+-KER_MINOR_15 := $(shell cd $(KSRC); echo `make kernelversion | cut -d. -f2` \>= 15 | bc -l)
++KER_MINOR_15 := $(shell [ "$(_KSRC_MIN)" -ge 15 ] 2>/dev/null && echo 1 || echo 0)
+ ifeq ($(KER_MAJOR_7), 1)
+ ccflags-y := $(EXTRA_CFLAGS)
+ else ifeq ($(KER_MAJOR_6), 1)
+diff --git a/core/regdb/rtw_regdb.h b/core/regdb/rtw_regdb.h
+index dad4bf2..e7c7f61 100644
+--- a/core/regdb/rtw_regdb.h
++++ b/core/regdb/rtw_regdb.h
+@@ -77,6 +77,16 @@ extern const struct rtw_regdb_ops regdb_ops;
+ #define __REGDB_OPS_ASSIGN_TEST(_dump_chplan_test)
+ #endif
+ 
++/* compat: gcc < 5 cannot constant-fold loads from a const struct inside
++ * BUILD_BUG_ON(), and kernels < 4.x name every compiletime_assert() of one macro
++ * expansion after the same __LINE__, so these compile-time-only sanity checks
++ * break the build. They generate no code; skip them on old compilers. */
++#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ < 5)
++#define REGDB_OPS_BUILD_BUG_ON(cond) do { } while (0)
++#else
++#define REGDB_OPS_BUILD_BUG_ON(cond) BUILD_BUG_ON(cond)
++#endif
++
+ #define DECL_REGDB_OPS( \
+ 	_init, \
+ 	_deinit, \
+@@ -105,13 +115,13 @@ const struct rtw_regdb_ops regdb_ops = { \
+ void assert_regdb_ops(void); \
+ void assert_regdb_ops(void) \
+ { \
+-	BUILD_BUG_ON(!regdb_ops.get_default_regd_2g); \
+-	BUILD_BUG_ON(!__REGDB_OPS_5GHZ_ASSERT); \
+-	BUILD_BUG_ON(!regdb_ops.is_domain_code_valid);\
+-	BUILD_BUG_ON(!regdb_ops.domain_get_ch); \
+-	BUILD_BUG_ON(!__REGDB_OPS_6GHZ_ASSERT); \
+-	BUILD_BUG_ON(!regdb_ops.get_chplan_from_alpha2); \
+-	BUILD_BUG_ON(!regdb_ops.get_ver_str); \
++	REGDB_OPS_BUILD_BUG_ON(!regdb_ops.get_default_regd_2g); \
++	REGDB_OPS_BUILD_BUG_ON(!__REGDB_OPS_5GHZ_ASSERT); \
++	REGDB_OPS_BUILD_BUG_ON(!regdb_ops.is_domain_code_valid);\
++	REGDB_OPS_BUILD_BUG_ON(!regdb_ops.domain_get_ch); \
++	REGDB_OPS_BUILD_BUG_ON(!__REGDB_OPS_6GHZ_ASSERT); \
++	REGDB_OPS_BUILD_BUG_ON(!regdb_ops.get_chplan_from_alpha2); \
++	REGDB_OPS_BUILD_BUG_ON(!regdb_ops.get_ver_str); \
+ }
+ 
+ #endif /* __RTW_REGDB_H__ */
+diff --git a/include/drv_types_usb.h b/include/drv_types_usb.h
+index 969a69b..1d4664a 100644
+--- a/include/drv_types_usb.h
++++ b/include/drv_types_usb.h
+@@ -67,6 +67,7 @@ typedef struct usb_data {
+ #ifdef PLATFORM_LINUX
+ 	struct usb_interface *pusbintf;
+ 	struct usb_device *pusbdev;
++	u8 usbfs_hidden; /* danpungwifi: we set RTW_USBFS_HIDE_BIT in pusbdev's devt */
+ #endif/* PLATFORM_LINUX */
+ 	u8 usb_support_interrupt;
+ } USB_DATA, *PUSB_DATA;
+diff --git a/os_dep/linux/os_intfs.c b/os_dep/linux/os_intfs.c
+index 590f69c..9825a38 100644
+--- a/os_dep/linux/os_intfs.c
++++ b/os_dep/linux/os_intfs.c
+@@ -517,43 +517,26 @@ void rtw_os_ndev_free(_adapter *adapter)
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 7, 8))
+ static void rtw_ethtool_get_drvinfo(struct net_device *dev, struct ethtool_drvinfo *info)
+ {
+-	struct wireless_dev *wdev = NULL;
+-	_adapter *padapter = NULL;
++	/*
++	 * Danpung-Only-WiFidriver: the stock netd/wl path on Gen5W asks ETHTOOL_GDRVINFO on wlan0.
++	 * The wiphy parent device (or its driver) can be NULL here, and the original code
++	 * dereferenced it unconditionally (kernel oops). Every pointer is checked now.
++	 */
++	struct wireless_dev *wdev = dev ? dev->ieee80211_ptr : NULL;
++	struct device *parent = (wdev && wdev->wiphy) ? wiphy_dev(wdev->wiphy) : NULL;
++	const char *driver_name = "rtl8852bu";
+ 
+-	wdev = dev->ieee80211_ptr;
+-	if (wdev) {
+-		strlcpy(info->driver, wiphy_dev(wdev->wiphy)->driver->name,
+-			sizeof(info->driver));
+-	} else {
+-		strlcpy(info->driver, "N/A", sizeof(info->driver));
+-	}
++	if (parent && parent->driver && parent->driver->name)
++		driver_name = parent->driver->name;
+ 
++	strlcpy(info->driver, driver_name, sizeof(info->driver));
+ 	strlcpy(info->version, DRIVERVERSION, sizeof(info->version));
++	strlcpy(info->fw_version, "N/A", sizeof(info->fw_version));
+ 
+-	padapter = (_adapter *)rtw_netdev_priv(dev);
+-
+-
+-	/*GEORGIA_TODO_FIXIT*/
+-	#if 0
+-	HAL_DATA_TYPE *hal_data = NULL;
+-	if (padapter) {
+-		hal_data = GET_PHL_COM(padapter);
+-	}
+-	if (hal_data) {
+-		scnprintf(info->fw_version, sizeof(info->fw_version), "%d.%d",
+-			  hal_data->firmware_version, hal_data->firmware_sub_version);
+-	} else
+-	#endif
+-	{
+-		strlcpy(info->fw_version, "N/A", sizeof(info->fw_version));
+-	}
+-
+-	if (wdev) {
+-		strlcpy(info->bus_info, dev_name(wiphy_dev(wdev->wiphy)),
+-			sizeof(info->bus_info));
+-	} else {
+-		strlcpy(info->bus_info, "N/A", sizeof(info->bus_info));
+-	}
++	if (parent)
++		strlcpy(info->bus_info, dev_name(parent), sizeof(info->bus_info));
++	else
++		strlcpy(info->bus_info, "usb", sizeof(info->bus_info));
+ }
+ 
+ static const char rtw_ethtool_gstrings_sta_stats[][ETH_GSTRING_LEN] = {
+@@ -2406,6 +2389,14 @@ int netdev_open(struct net_device *pnetdev)
+ 		return 0;
+ 	}
+ 
++	/* danpungwifi: do not open while the device is being removed or is
++	 * already unplugged (no chip init against a device that is gone) */
++#ifdef CONFIG_USB_HCI
++	if (adapter_to_dvobj(padapter)->processing_dev_remove == _TRUE
++	    || interface_to_usbdev(dvobj_to_usb(adapter_to_dvobj(padapter))->pusbintf)->state == USB_STATE_NOTATTACHED)
++		return -ENODEV;
++#endif
++
+ 	RTW_INFO(FUNC_NDEV_FMT" , netif_up=%d\n", FUNC_NDEV_ARG(pnetdev), padapter->netif_up);
+ 	/*rtw_dump_stack();*/
+ 	_rtw_mutex_lock_interruptible(&(adapter_to_dvobj(padapter)->hw_init_mutex));
+diff --git a/os_dep/linux/usb_intf.c b/os_dep/linux/usb_intf.c
+index ccf42ba..b52da5e 100644
+--- a/os_dep/linux/usb_intf.c
++++ b/os_dep/linux/usb_intf.c
+@@ -41,6 +41,55 @@ static int rtw_dev_resume(struct usb_interface *intf);
+ static int rtw_dev_probe(struct usb_interface *pusb_intf, const struct usb_device_id *pdid);
+ static void rtw_dev_remove(struct usb_interface *pusb_intf);
+ 
++/*
++ * danpungwifi: keep usbfs away from a dongle this driver owns.
++ *
++ * The head unit's stock Android Auto service opens every new USB device through
++ * usbfs (/dev/bus/usb/BBB/DDD) and sends it Android Open Accessory vendor requests
++ * (51, 52, 53). usbdev_open() in drivers/usb/core/devio.c finds the usb_device by
++ * comparing each device's dev.devt with the node's i_rdev (usbdev_lookup_by_devt).
++ * While RTW_USBFS_HIDE_BIT is set in our device's devt nothing matches, so the open
++ * fails with -ENODEV before any request can be sent.
++ *
++ * - The bit is bit 19 of the minor (MINORBITS is 20). usbfs minors are
++ *   (bus - 1) * 128 + (devnum - 1) < 8192, so no real node has it, and MAJOR()
++ *   stays USB_DEVICE_MAJOR.
++ * - devt must be back to normal before device_del() of the usb_device, which
++ *   removes /sys/dev/char/<major>:<minor> by the current devt. On unplug,
++ *   usb_disconnect() calls usb_disable_device() (which unbinds us) before
++ *   device_del(); rmmod and sysfs unbind also go through rtw_dev_remove(). The bit
++ *   is cleared first thing there, and on every probe failure.
++ * - An fd opened before probe set the bit stays usable; that is why the daemon
++ *   loads this module before Android starts its USB host service.
++ */
++#define RTW_USBFS_HIDE_BIT	0x00080000
++
++static int rtw_usbfs_block = 1;
++module_param(rtw_usbfs_block, int, 0644);
++MODULE_PARM_DESC(rtw_usbfs_block, "Refuse usbfs opens of a bound dongle (blocks AOA probing): 0 off, 1 on");
++
++static u8 rtw_usbfs_hide(struct usb_interface *intf)
++{
++	struct usb_device *udev = interface_to_usbdev(intf);
++
++	if (!rtw_usbfs_block)
++		return _FALSE;
++	if (MAJOR(udev->dev.devt) != USB_DEVICE_MAJOR || (udev->dev.devt & RTW_USBFS_HIDE_BIT))
++		return _FALSE;
++
++	udev->dev.devt |= RTW_USBFS_HIDE_BIT;
++	dev_info(&intf->dev, "usbfs access to this device blocked while bound\n");
++	return _TRUE;
++}
++
++static void rtw_usbfs_unhide(struct usb_interface *intf)
++{
++	struct usb_device *udev = interface_to_usbdev(intf);
++
++	udev->dev.devt &= ~RTW_USBFS_HIDE_BIT;
++	dev_info(&intf->dev, "usbfs access to this device restored\n");
++}
++
+ static void rtw_dev_shutdown(struct device *dev)
+ {
+ 	struct usb_interface *usb_intf = container_of(dev, struct usb_interface, dev);
+@@ -883,9 +932,13 @@ static int rtw_dev_probe(struct usb_interface *pusb_intf, const struct usb_devic
+ {
+ 	_adapter *padapter = NULL;
+ 	struct dvobj_priv *dvobj;
++	u8 usbfs_hidden;
+ 
+ 	RTW_INFO("+%s\n", __func__);
+ 
++	/* danpungwifi: first, so the window in which usbfs can still open the device is short */
++	usbfs_hidden = rtw_usbfs_hide(pusb_intf);
++
+ 	/* step 0. */
+ 	process_spec_devid(pdid);
+ 
+@@ -895,6 +948,7 @@ static int rtw_dev_probe(struct usb_interface *pusb_intf, const struct usb_devic
+ 		RTW_ERR("usb_dvobj_init Failed!\n");
+ 		goto exit;
+ 	}
++	dvobj_to_usb(dvobj)->usbfs_hidden = usbfs_hidden;
+ 
+ 	if (devobj_trx_resource_init(dvobj) == _FAIL)
+ 		goto free_dvobj;
+@@ -995,6 +1049,8 @@ free_trx_reso:
+ free_dvobj:
+ 	usb_dvobj_deinit(pusb_intf);
+ exit:
++	if (usbfs_hidden)
++		rtw_usbfs_unhide(pusb_intf);
+ 	return -ENODEV;
+ }
+ 
+@@ -1012,6 +1068,12 @@ static void rtw_dev_remove(struct usb_interface *pusb_intf)
+ 
+ 	RTW_INFO("+%s\n", __func__);
+ 
++	/* danpungwifi: undo the usbfs block before anything on the way out can fail */
++	if (dvobj_to_usb(dvobj)->usbfs_hidden) {
++		dvobj_to_usb(dvobj)->usbfs_hidden = _FALSE;
++		rtw_usbfs_unhide(pusb_intf);
++	}
++
+ 	dvobj->processing_dev_remove = _TRUE;
+ 
+ 	dev_set_surprise_removed(dvobj);
+diff --git a/os_dep/linux/usb_ops_linux.c b/os_dep/linux/usb_ops_linux.c
+index 9b0bda2..cd28e01 100644
+--- a/os_dep/linux/usb_ops_linux.c
++++ b/os_dep/linux/usb_ops_linux.c
+@@ -138,6 +138,10 @@ int usbctrl_vendorreq(struct dvobj_priv *pdvobjpriv, u8 request, u16 value, u16
+ 				break;
+ 			}
+ 
++			/* danpungwifi: the device is gone (-ENODEV / -ESHUTDOWN above): no more retries */
++			if (RTW_CANNOT_IO(pdvobjpriv))
++				break;
++
+ 		}
+ 
+ 		if (status == len)
+@@ -361,7 +365,13 @@ check_completion:
+ 		//RTW_INFO("%s usb_write_port_cnt = %d\n", __func__, ATOMIC_READ(&phl_com->usb_write_port_cnt));
+ 	}
+ #endif
+-	rtw_phl_tx_req_notify(pdvobj->phl);
++	/*
++	 * danpungwifi: no new tx round for a removed device. A completion that comes in
++	 * while the remove path tears the phl down would otherwise schedule its tx
++	 * handler again around the time that handler is deregistered.
++	 */
++	if (!dev_is_surprise_removed(pdvobj))
++		rtw_phl_tx_req_notify(pdvobj->phl);
+ 
+ }
+ 
+@@ -566,6 +576,10 @@ static void rtw_usb_read_port_complete(struct urb *urb, struct pt_regs *regs)
+ #endif
+ 		if (rtw_inc_and_chk_continual_io_error(dvobj) == _TRUE)
+ 			dev_set_surprise_removed(dvobj);
++		/* danpungwifi: rxgone - device unplugged or being reset (below CONFIGURED;
++		 * SUSPENDED is above): stop now instead of waiting for the continual-error count */
++		if (urb->dev == NULL || urb->dev->state < USB_STATE_CONFIGURED)
++			dev_set_surprise_removed(dvobj);
+ 
+ 		switch (urb->status) {
+ 		case -EINVAL:

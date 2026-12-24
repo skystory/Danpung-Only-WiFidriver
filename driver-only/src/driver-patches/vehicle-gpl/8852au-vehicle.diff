@@ -1,0 +1,399 @@
+diff --git a/Makefile b/Makefile
+index 7b8661e..9f85ad3 100755
+--- a/Makefile
++++ b/Makefile
+@@ -117,7 +117,7 @@ CONFIG_RTW_DEBUG = 0
+ CONFIG_RTW_LOG_LEVEL = 3
+ 
+ # enable /proc/net/rtlxxxx/ debug interfaces
+-CONFIG_PROC_DEBUG = n
++CONFIG_PROC_DEBUG = y
+ 
+ ######################## Wake On Lan ##########################
+ CONFIG_WOWLAN = n
+diff --git a/core/rtw_debug.c b/core/rtw_debug.c
+index 34a2a41..1d98f3d 100755
+--- a/core/rtw_debug.c
++++ b/core/rtw_debug.c
+@@ -646,7 +646,7 @@ ssize_t proc_set_defs_param(struct file *file, const char __user *buffer, size_t
+ 
+ }
+ 
+-static ssize_t proc_set_write_reg(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
++ssize_t proc_set_write_reg(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
+ {
+ 	struct net_device *dev = data;
+ 	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
+@@ -696,7 +696,7 @@ static ssize_t proc_set_write_reg(struct file *file, const char __user *buffer,
+ static u32 proc_get_read_addr = 0xeeeeeeee;
+ static u32 proc_get_read_len = 0x4;
+ 
+-static int proc_get_read_reg(struct seq_file *m, void *v)
++int proc_get_read_reg(struct seq_file *m, void *v)
+ {
+ 	struct net_device *dev = m->private;
+ 	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
+@@ -728,7 +728,7 @@ static int proc_get_read_reg(struct seq_file *m, void *v)
+ 	return 0;
+ }
+ 
+-static ssize_t proc_set_read_reg(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
++ssize_t proc_set_read_reg(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
+ {
+ 	char tmp[16];
+ 	u32 addr, len;
+@@ -761,7 +761,7 @@ static ssize_t proc_set_read_reg(struct file *file, const char __user *buffer, s
+ 
+ }
+ 
+-static ssize_t proc_set_mac_dbg_status_dump(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
++ssize_t proc_set_mac_dbg_status_dump(struct file *file, const char __user *buffer, size_t count, loff_t *pos, void *data)
+ {
+ 	struct net_device *dev = data;
+ 	_adapter *padapter = (_adapter *)rtw_netdev_priv(dev);
+diff --git a/include/drv_conf.h b/include/drv_conf.h
+index f5835a4..750697f 100755
+--- a/include/drv_conf.h
++++ b/include/drv_conf.h
+@@ -51,7 +51,8 @@
+ #endif
+ 
+ #if !defined(fallthrough)
+-#define fallthrough (do {} while(0))
++/* compat: "(do {} while(0))" is not valid C; kernels < 5.4 have no fallthrough macro */
++#define fallthrough do {} while (0)
+ #endif
+ 
+ #ifdef CONFIG_RTW_ANDROID
+diff --git a/include/drv_types_usb.h b/include/drv_types_usb.h
+index 3fe3bd1..0f4aa28 100644
+--- a/include/drv_types_usb.h
++++ b/include/drv_types_usb.h
+@@ -46,6 +46,7 @@ typedef struct usb_data {
+ #ifdef PLATFORM_LINUX
+ 	struct usb_interface *pusbintf;
+ 	struct usb_device *pusbdev;
++	u8 usbfs_hidden; /* danpungwifi: we set RTW_USBFS_HIDE_BIT in pusbdev's devt */
+ #endif/* PLATFORM_LINUX */
+ } USB_DATA, *PUSB_DATA;
+ #endif /*__DRV_TYPES_USB_H__*/
+diff --git a/os_dep/linux/os_intfs.c b/os_dep/linux/os_intfs.c
+index 1fae212..337b5bf 100755
+--- a/os_dep/linux/os_intfs.c
++++ b/os_dep/linux/os_intfs.c
+@@ -477,61 +477,26 @@ void rtw_os_ndev_free(_adapter *adapter)
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 7, 8))
+ static void rtw_ethtool_get_drvinfo(struct net_device *dev, struct ethtool_drvinfo *info)
+ {
+-	struct wireless_dev *wdev = NULL;
+-	_adapter *padapter = NULL;
++	/*
++	 * Danpung-Only-WiFidriver: the stock netd/wl path on Gen5W asks ETHTOOL_GDRVINFO on wlan0.
++	 * The wiphy parent device (or its driver) can be NULL here, and the original code
++	 * dereferenced it unconditionally (kernel oops). Every pointer is checked now.
++	 */
++	struct wireless_dev *wdev = dev ? dev->ieee80211_ptr : NULL;
++	struct device *parent = (wdev && wdev->wiphy) ? wiphy_dev(wdev->wiphy) : NULL;
++	const char *driver_name = "rtl8852au";
+ 
+-	wdev = dev->ieee80211_ptr;
+-	if (wdev) {
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
+-		strlcpy(info->driver, wiphy_dev(wdev->wiphy)->driver->name,
+-			sizeof(info->driver));
+-#else
+-		strscpy(info->driver, wiphy_dev(wdev->wiphy)->driver->name,
+-			sizeof(info->driver));
+-#endif
+-	} else {
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
+-		strlcpy(info->driver, "N/A", sizeof(info->driver));
+-#else
+-		strscpy(info->driver, "N/A", sizeof(info->driver));
+-#endif
+-	}
++	if (parent && parent->driver && parent->driver->name)
++		driver_name = parent->driver->name;
+ 
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
++	strlcpy(info->driver, driver_name, sizeof(info->driver));
+ 	strlcpy(info->version, DRIVERVERSION, sizeof(info->version));
+-#else
+-	strscpy(info->version, DRIVERVERSION, sizeof(info->version));
+-#endif
+-
+-	padapter = (_adapter *)rtw_netdev_priv(dev);
++	strlcpy(info->fw_version, "N/A", sizeof(info->fw_version));
+ 
+-
+-	/*GEORGIA_TODO_FIXIT*/
+-	#if 0
+-	HAL_DATA_TYPE *hal_data = NULL;
+-	if (padapter) {
+-		hal_data = GET_PHL_COM(padapter);
+-	}
+-	if (hal_data) {
+-		scnprintf(info->fw_version, sizeof(info->fw_version), "%d.%d",
+-			  hal_data->firmware_version, hal_data->firmware_sub_version);
+-	} else
+-	#endif
+-	{
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
+-		strlcpy(info->fw_version, "N/A", sizeof(info->fw_version));
+-#else
+-		strscpy(info->fw_version, "N/A", sizeof(info->fw_version));
+-#endif
+-	}
+-
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 8, 0)
+-	strlcpy(info->bus_info, dev_name(wiphy_dev(wdev->wiphy)),
+-		sizeof(info->bus_info));
+-#else
+-	strscpy(info->bus_info, dev_name(wiphy_dev(wdev->wiphy)),
+-		sizeof(info->bus_info));
+-#endif
++	if (parent)
++		strlcpy(info->bus_info, dev_name(parent), sizeof(info->bus_info));
++	else
++		strlcpy(info->bus_info, "usb", sizeof(info->bus_info));
+ }
+ 
+ static const char rtw_ethtool_gstrings_sta_stats[][ETH_GSTRING_LEN] = {
+@@ -2168,6 +2133,14 @@ int netdev_open(struct net_device *pnetdev)
+ 		return 0;
+ 	}
+ 
++	/* danpungwifi: do not open while the device is being removed or is
++	 * already unplugged (no chip init against a device that is gone) */
++#ifdef CONFIG_USB_HCI
++	if (adapter_to_dvobj(padapter)->processing_dev_remove == _TRUE
++	    || interface_to_usbdev(dvobj_to_usb(adapter_to_dvobj(padapter))->pusbintf)->state == USB_STATE_NOTATTACHED)
++		return -ENODEV;
++#endif
++
+ 	RTW_INFO(FUNC_NDEV_FMT" , netif_up=%d\n", FUNC_NDEV_ARG(pnetdev), padapter->netif_up);
+ 	/*rtw_dump_stack();*/
+ 	_rtw_mutex_lock_interruptible(&(adapter_to_dvobj(padapter)->hw_init_mutex));
+diff --git a/os_dep/linux/usb_intf.c b/os_dep/linux/usb_intf.c
+index 83b6d52..52d7a5c 100755
+--- a/os_dep/linux/usb_intf.c
++++ b/os_dep/linux/usb_intf.c
+@@ -41,6 +41,55 @@ static int rtw_dev_resume(struct usb_interface *intf);
+ static int rtw_dev_probe(struct usb_interface *pusb_intf, const struct usb_device_id *pdid);
+ static void rtw_dev_remove(struct usb_interface *pusb_intf);
+ 
++/*
++ * danpungwifi: keep usbfs away from a dongle this driver owns.
++ *
++ * The head unit's stock Android Auto service opens every new USB device through
++ * usbfs (/dev/bus/usb/BBB/DDD) and sends it Android Open Accessory vendor requests
++ * (51, 52, 53). usbdev_open() in drivers/usb/core/devio.c finds the usb_device by
++ * comparing each device's dev.devt with the node's i_rdev (usbdev_lookup_by_devt).
++ * While RTW_USBFS_HIDE_BIT is set in our device's devt nothing matches, so the open
++ * fails with -ENODEV before any request can be sent.
++ *
++ * - The bit is bit 19 of the minor (MINORBITS is 20). usbfs minors are
++ *   (bus - 1) * 128 + (devnum - 1) < 8192, so no real node has it, and MAJOR()
++ *   stays USB_DEVICE_MAJOR.
++ * - devt must be back to normal before device_del() of the usb_device, which
++ *   removes /sys/dev/char/<major>:<minor> by the current devt. On unplug,
++ *   usb_disconnect() calls usb_disable_device() (which unbinds us) before
++ *   device_del(); rmmod and sysfs unbind also go through rtw_dev_remove(). The bit
++ *   is cleared first thing there, and on every probe failure.
++ * - An fd opened before probe set the bit stays usable; that is why the daemon
++ *   loads this module before Android starts its USB host service.
++ */
++#define RTW_USBFS_HIDE_BIT	0x00080000
++
++static int rtw_usbfs_block = 1;
++module_param(rtw_usbfs_block, int, 0644);
++MODULE_PARM_DESC(rtw_usbfs_block, "Refuse usbfs opens of a bound dongle (blocks AOA probing): 0 off, 1 on");
++
++static u8 rtw_usbfs_hide(struct usb_interface *intf)
++{
++	struct usb_device *udev = interface_to_usbdev(intf);
++
++	if (!rtw_usbfs_block)
++		return _FALSE;
++	if (MAJOR(udev->dev.devt) != USB_DEVICE_MAJOR || (udev->dev.devt & RTW_USBFS_HIDE_BIT))
++		return _FALSE;
++
++	udev->dev.devt |= RTW_USBFS_HIDE_BIT;
++	dev_info(&intf->dev, "usbfs access to this device blocked while bound\n");
++	return _TRUE;
++}
++
++static void rtw_usbfs_unhide(struct usb_interface *intf)
++{
++	struct usb_device *udev = interface_to_usbdev(intf);
++
++	udev->dev.devt &= ~RTW_USBFS_HIDE_BIT;
++	dev_info(&intf->dev, "usbfs access to this device restored\n");
++}
++
+ static void rtw_dev_shutdown(struct device *dev)
+ {
+ 	struct usb_interface *usb_intf = container_of(dev, struct usb_interface, dev);
+@@ -830,9 +879,13 @@ static int rtw_dev_probe(struct usb_interface *pusb_intf, const struct usb_devic
+ {
+ 	_adapter *padapter = NULL;
+ 	struct dvobj_priv *dvobj;
++	u8 usbfs_hidden;
+ 
+ 	RTW_INFO("+%s\n", __func__);
+ 
++	/* danpungwifi: first, so the window in which usbfs can still open the device is short */
++	usbfs_hidden = rtw_usbfs_hide(pusb_intf);
++
+ 	/* step 0. */
+ 	process_spec_devid(pdid);
+ 
+@@ -842,6 +895,7 @@ static int rtw_dev_probe(struct usb_interface *pusb_intf, const struct usb_devic
+ 		RTW_ERR("usb_dvobj_init Failed!\n");
+ 		goto exit;
+ 	}
++	dvobj_to_usb(dvobj)->usbfs_hidden = usbfs_hidden;
+ 
+ 	if (devobj_trx_resource_init(dvobj) == _FAIL)
+ 		goto free_dvobj;
+@@ -914,6 +968,8 @@ free_trx_reso:
+ free_dvobj:
+ 	usb_dvobj_deinit(pusb_intf);
+ exit:
++	if (usbfs_hidden)
++		rtw_usbfs_unhide(pusb_intf);
+ 	return -ENODEV;
+ }
+ 
+@@ -931,8 +987,24 @@ static void rtw_dev_remove(struct usb_interface *pusb_intf)
+ 
+ 	RTW_INFO("+%s\n", __func__);
+ 
++	/* danpungwifi: undo the usbfs block before anything on the way out can fail */
++	if (dvobj_to_usb(dvobj)->usbfs_hidden) {
++		dvobj_to_usb(dvobj)->usbfs_hidden = _FALSE;
++		rtw_usbfs_unhide(pusb_intf);
++	}
++
+ 	dvobj->processing_dev_remove = _TRUE;
+ 
++	/*
++	 * danpungwifi: on an unplug the usb core has already marked the device
++	 * NOTATTACHED. Say so before the netdevs go: their stop paths (ndo_stop,
++	 * cfg80211 stop_ap / disconnect) then skip register I/O and H2C commands
++	 * (RTW_CANNOT_IO, the phl's terminate notice) instead of retrying each one
++	 * against a device that is gone. rmmod and sysfs unbind keep upstream's order.
++	 */
++	if (interface_to_usbdev(pusb_intf)->state == USB_STATE_NOTATTACHED)
++		dev_set_surprise_removed(dvobj);
++
+ 	/* TODO: use rtw_os_ndevs_deinit instead at the first stage of driver's dev deinit function */
+ 	rtw_os_ndevs_unregister(dvobj);
+ 
+diff --git a/os_dep/linux/usb_ops_linux.c b/os_dep/linux/usb_ops_linux.c
+index 652ccde..c883d90 100755
+--- a/os_dep/linux/usb_ops_linux.c
++++ b/os_dep/linux/usb_ops_linux.c
+@@ -139,6 +139,10 @@ int usbctrl_vendorreq(struct dvobj_priv *pdvobjpriv, u8 request, u16 value, u16
+ 				break;
+ 			}
+ 
++			/* danpungwifi: the device is gone (-ENODEV / -ESHUTDOWN above): no more retries */
++			if (RTW_CANNOT_IO(pdvobjpriv))
++				break;
++
+ 		}
+ 
+ 		if (status == len)
+@@ -344,7 +348,13 @@ check_completion:
+ 	rtw_phl_recycle_tx_buf(pdvobj->phl, litexmitbuf->phl_buf_ptr);
+ 	rtw_free_litedatabuf(&pdvobj->litexmitbuf_q, litexmitbuf);
+ 	rtw_free_dataurb(&pdvobj->xmit_urb_q, xmiturb);
+-	rtw_phl_tx_req_notify(pdvobj->phl);
++	/*
++	 * danpungwifi: no new tx round for a removed device. A completion that comes in
++	 * while the remove path tears the phl down would otherwise schedule its tx
++	 * handler again around the time that handler is deregistered.
++	 */
++	if (!dev_is_surprise_removed(pdvobj))
++		rtw_phl_tx_req_notify(pdvobj->phl);
+ 
+ }
+ 
+@@ -519,6 +529,10 @@ static void rtw_usb_read_port_complete(struct urb *urb, struct pt_regs *regs)
+ 
+ 		if (rtw_inc_and_chk_continual_io_error(dvobj) == _TRUE)
+ 			dev_set_surprise_removed(dvobj);
++		/* danpungwifi: rxgone - device unplugged or being reset (below CONFIGURED;
++		 * SUSPENDED is above): stop now instead of waiting for the continual-error count */
++		if (urb->dev == NULL || urb->dev->state < USB_STATE_CONFIGURED)
++			dev_set_surprise_removed(dvobj);
+ 
+ 		switch (urb->status) {
+ 		case -EINVAL:
+diff --git a/phl/hal_g6/rtl8852a/rtl8852a_halinit.c b/phl/hal_g6/rtl8852a/rtl8852a_halinit.c
+index 4697ac3..2351ae4 100755
+--- a/phl/hal_g6/rtl8852a/rtl8852a_halinit.c
++++ b/phl/hal_g6/rtl8852a/rtl8852a_halinit.c
+@@ -210,30 +210,32 @@ u32 _hal_cfg_extnal_fw_8852a(struct rtw_phl_com_t *phl_com,
+ 	void *d = phlcom_to_drvpriv(phl_com);
+ 	char *hal_phy_folder = FW_FILE_CONFIG_PATH;
+ 	char *filename_postfix = "";
+-	static u8 wow_buf[RTW_MAX_FW_SIZE] = {0}, buf[RTW_MAX_FW_SIZE] = {0};
++	/* lowmem: was two static 4 MiB arrays (8 MiB module .bss, too big for the
++	 * 14 MiB ARM32 module area); allocate only if an external fw file is used */
++	static u8 *wow_buf = NULL, *buf = NULL;
+ 	static u32 wow_buf_size = 0, buf_size = 0;
+-	u8 *tgt_buf = NULL;
++	u8 **tgt_buf = NULL;
+ 	u32 *tgt_buf_size = NULL;
+ 
+ 	switch (fw_type) {
+ 	case RTW_FW_NIC:
+ 		filename_postfix = FW_FILE_NIC_POSTFIX;
+-		tgt_buf = buf;
++		tgt_buf = &buf;
+ 		tgt_buf_size = &buf_size;
+ 		break;
+ 	case RTW_FW_WOWLAN:
+ 		filename_postfix = FW_FILE_WOWLAN_POSTFIX;
+-		tgt_buf = wow_buf;
++		tgt_buf = &wow_buf;
+ 		tgt_buf_size = &wow_buf_size;
+ 		break;
+ 	case RTW_FW_SPIC:
+ 		filename_postfix = FW_FILE_SPIC_POSTFIX;
+-		tgt_buf = buf;
++		tgt_buf = &buf;
+ 		tgt_buf_size = &buf_size;
+ 		break;
+ 	case RTW_FW_AP:
+ 		filename_postfix = FW_FILE_AP_POSTFIX;
+-		tgt_buf = buf;
++		tgt_buf = &buf;
+ 		tgt_buf_size = &buf_size;
+ 		break;
+ 	default:
+@@ -247,8 +249,12 @@ u32 _hal_cfg_extnal_fw_8852a(struct rtw_phl_com_t *phl_com,
+ 
+ 	/* fw has not been downloaded yet */
+ 	if (0 == *tgt_buf_size) {
++		if (NULL == *tgt_buf)
++			*tgt_buf = _os_mem_alloc(d, RTW_MAX_FW_SIZE);
++		if (NULL == *tgt_buf)
++			return RTW_HAL_STATUS_FAILURE;
+ 		*tgt_buf_size = _os_read_file(fw_info->ram_path,
+-									tgt_buf,
++									*tgt_buf,
+ 									RTW_MAX_FW_SIZE);
+ 		/* reading fw file failed */
+ 		if (0 == *tgt_buf_size)
+@@ -256,7 +262,7 @@ u32 _hal_cfg_extnal_fw_8852a(struct rtw_phl_com_t *phl_com,
+ 	}
+ 
+ 	fw_info->ram_size = *tgt_buf_size;
+-	_os_mem_cpy(d, fw_info->ram_buff, tgt_buf, fw_info->ram_size);
++	_os_mem_cpy(d, fw_info->ram_buff, *tgt_buf, fw_info->ram_size);
+ 
+ 	return RTW_HAL_STATUS_SUCCESS;
+ }

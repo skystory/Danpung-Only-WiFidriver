@@ -1,0 +1,52 @@
+#!/system/bin/sh
+# hal-gate <in> <out> — NEMESIS LivePatch exec 도구 (/system/lib/libhardware_legacy.so)
+#   순정 Wi-Fi HAL 의 "드라이버 적재 확인" 호출 한 곳을, wlan0 이 있으면 1(적재됨)을 돌려주는 작은 함수로 바꾼다.
+#   wlan0(USB 동글)이 있으면 순정이 내장 칩 드라이버(bcmdhd)를 insmod 하려 하지 않고 바로 핫스팟 단계로 간다.
+#   wlan0 이 없으면 원래 함수를 그대로 부른다.
+#   - 알려진 순정 파일(md5)일 때만 바꾼다. 바꾼 결과도 미리 정해 둔 md5 와 같아야 내보낸다.
+#   - 이미 바뀐 파일 → exit 10(그대로 통과), 모르는 파일 → exit 10(그대로 통과, 게이트 없음: 대역 bcmdhd 방식으로 동작).
+#   - 조각: bin/gate/b1-*.bin, b2-*.bin (소스 src/gate/cave.S, site.S — 주소를 넣어 직접 어셈블).
+#   mksh + toolbox 만 사용(md5, dd, cat, rm, mv, chmod). 내부 실패는 exit 10(게이트 없이 통과).
+# 빌드 1: 호출 자리 0x42d8, 함수 자리 0x5724 (원래 함수 0x2868, access PLT 0x21e0)
+STOCK1=f81b0eb4b392bc766e0bcc1488272e0e
+P2_1=ef847b5075e01067a071c59434a9ac44      # 빌드 1 을 호출 자리만 고친 이전 수정본: 같은 조각으로 게이트가 됨
+GATED1=257a8a42268916576a16816219ea929c
+SITE1=17112; SITE1_END=17116; CAVE1=22308; CAVE1_END=22356
+# 빌드 2: 호출 자리 0x43bc, 함수 자리 0x57ec (원래 함수 0x288c, access PLT 0x2204)
+STOCK2=5491a1a37e2c252dc55fc3e2036f0f6b
+GATED2=afcf78f5f2109e8e61ccdc26319cf32d
+SITE2=17340; SITE2_END=17344; CAVE2=22508; CAVE2_END=22556
+
+export PATH=/system/bin:/system/xbin:$PATH              # 부팅 초기(LivePatch) 환경에서도 md5·dd 를 찾게
+input_file="$1"; output_file="$2"
+tool_dir="${0%/*}"
+[ -n "$input_file" ] && [ -n "$output_file" ] || { echo "hal-gate: usage: hal-gate <in> <out>"; exit 1; }
+rm -f "$output_file"                                     # 이전 실행이 남긴 결과를 쓰지 않게(exit 10 길 포함)
+set -- $(md5 "$input_file" 2>/dev/null)
+input_md5="$1"
+case "$input_md5" in
+    $GATED1|$GATED2) echo "hal-gate: already gated: passed through"; exit 10 ;;
+    $STOCK1|$P2_1) site=$SITE1; site_end=$SITE1_END; cave=$CAVE1; cave_end=$CAVE1_END; piece=b1; expect_md5=$GATED1 ;;
+    $STOCK2)       site=$SITE2; site_end=$SITE2_END; cave=$CAVE2; cave_end=$CAVE2_END; piece=b2; expect_md5=$GATED2 ;;
+    *) echo "hal-gate: libhardware_legacy.so ${input_md5:-unreadable} is not a known file: passed through, no gate"; exit 10 ;;
+esac
+# 아래 내부 실패는 모두 exit 10(그대로 통과): 0·10 이 아니면 NEMESIS 가 패치 전체(설치)를 실패로 본다.
+# 게이트가 없어도 패키지는 대역 bcmdhd 방식으로 동작하므로 통과가 안전하다.
+for piece_file in "$tool_dir/gate/$piece-site.bin" "$tool_dir/gate/$piece-cave.bin"; do
+    [ -s "$piece_file" ] || { echo "hal-gate: missing $piece_file: passed through, no gate"; exit 10; }
+done
+part="$output_file.part"
+rm -f "$part.1" "$part.2" "$part.3" "$part.out"
+{ dd if="$input_file" of="$part.1" bs=4 count=$((site / 4)) &&
+  dd if="$input_file" of="$part.2" bs=4 skip=$((site_end / 4)) count=$(((cave - site_end) / 4)) &&
+  dd if="$input_file" of="$part.3" bs=4 skip=$((cave_end / 4)) &&
+  cat "$part.1" "$tool_dir/gate/$piece-site.bin" "$part.2" "$tool_dir/gate/$piece-cave.bin" "$part.3" > "$part.out"; } >/dev/null 2>&1
+cut_rc=$?
+rm -f "$part.1" "$part.2" "$part.3"
+[ $cut_rc -eq 0 ] || { rm -f "$part.out"; echo "hal-gate: cutting failed: passed through, no gate"; exit 10; }
+chmod 644 "$part.out" 2>/dev/null                        # 라이브러리 권한(umask 와 무관하게)
+set -- $(md5 "$part.out" 2>/dev/null)
+[ "$1" = "$expect_md5" ] || { rm -f "$part.out"; echo "hal-gate: result ${1:-unreadable} is not the expected $expect_md5 (input $input_md5): passed through, no gate"; exit 10; }
+mv "$part.out" "$output_file" || { rm -f "$part.out" "$output_file"; echo "hal-gate: cannot write $output_file: passed through, no gate"; exit 10; }   # 확인된 결과만 내보냄
+echo "hal-gate: gated (input $input_md5, build $piece)"
+exit 0
