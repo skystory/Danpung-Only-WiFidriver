@@ -14,7 +14,9 @@ Realtek USB Wi-Fi 동글로 순정 핫스팟을 띄워, 단풍(Danpung)의 무�
 ## 설치
 
 1. 같은 동글 드라이버를 올리는 다른 무선 프로젝션 패키지가 있으면 먼저 제거하고, USB ADB 를 끕니다.
-2. 릴리스의 `Danpung-Only-WiFidriver.zip` 을 NEMESIS 로 설치합니다(NEMESIS `usb-handler` 1.17.1 이상).
+2. 릴리스에서 둘 중 하나로 설치합니다(NEMESIS `usb-handler` 1.17.1 이상).
+   - `Danpung-Only-WiFidriver-<버전>-usb.zip` — 압축을 풀어 USB 최상위에 `NEMESIS.data` 와 `packages/` 가 오게 넣고 헤드유닛에 꽂음
+   - `Danpung-Only-WiFidriver-<버전>-nemesis.zip` — NEMESIS 패키지 그대로(패키지 스토어 제출·NEMESIS Manager 설치용)
 3. 동글을 꽂고 재부팅한 뒤, NEMESIS 에서 **단풍전용와이파이드라이버 → 런처**로 상태를 확인합니다.
 
 자세한 안내는 [`README-KO.md`](README-KO.md), 동작 방식·로그 보는 법은 [`driver-only/README.md`](driver-only/README.md),

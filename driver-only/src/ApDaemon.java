@@ -54,9 +54,10 @@ public final class ApDaemon {
     static long enablingStuckMs = 15000, noHostapdMs = 10000, disabledMs = 30000, noProjectionModeMs = 10000,
                 idleNormalModeMs = 20000, failedMs = 5000, restartGapMs = 20000, networkEveryMs = 10000;
     static int restartWindowMax = 6; static long restartWindowMs = 600000;
+    static int aaMaxConnects = 3;
     // AA 깨우기 시간값
-    static long aaServiceWaitMs = 60000, aaServiceSettleMs = 3000, aaRunningSettleMs = 500, aaPhoneWaitMs = 120000,
-                aaGraceMissedMs = 500, aaGraceConnectedMs = 2000, aaGraceNewPhoneMs = 10000, aaWatchMs = 30000,
+    static long aaServiceWaitMs = 60000, aaServiceSettleMs = 3000, aaRunningSettleMs = 500, aaPhoneWaitMs = 180000,
+                aaGraceMissedMs = 500, aaGraceConnectedMs = 2000, aaGraceNewPhoneMs = 10000, aaWatchMs = 30000, aaStockGraceMs = 4000,
                 aaNoReactionMs = 12000, aaSppWaitMs = 24000, aaBusyWaitMs = 60000, aaApBackWaitMs = 30000, aaPollMs = 500;
     static String root = "";                          // 시험용 경로 접두사
 
@@ -579,9 +580,23 @@ public final class ApDaemon {
             boolean accNow = accOff();
             if (accNow != accStopped) {
                 accStopped = accNow; accStoppedShared = accNow;
-                if (accNow) { log("시동 꺼짐(" + accSource + ") — 핫스팟 끔(시동이 켜지면 바로 다시 켬)"); accOffHandledAt = -1; network(false); }
-                else { wakeAt = time; aaWakeCycleDone = false; log("시동 켜짐(" + accSource + ") — 핫스팟을 바로 켬"); }
+                if (accNow) {
+                    log("시동 꺼짐(" + accSource + ") — 핫스팟 끔(시동이 켜지면 바로 다시 켬)"); accOffHandledAt = -1; network(false);
+                    AaLogWatcher logWatcher = aaWatcher; if (logWatcher != null) logWatcher.stopSoon(30000);
+                } else {
+                    wakeAt = time; aaWakeCycleDone = false; linkDrops = 0;
+                    log("시동 켜짐(" + accSource + ") — 핫스팟을 바로 켬");
+                    ensureLogWatcher().linkOnly = false;              // 다시 붙는 과정부터 기록
+                }
             }
+            trackLink(time, state);
+            AaLogWatcher logWatcher = aaWatcher;
+            if (!accStopped && state == AP_ENABLED && (logWatcher == null || !logWatcher.running)
+                    && (logWatcherStartedAt < 0 || time - logWatcherStartedAt >= 60000)) {   // 기록이 멈췄으면 다시 켬(1분에 한 번까지)
+                logWatcherStartedAt = time; logWatcher = ensureLogWatcher(); logWatcher.linkOnly = linkActive;
+            }
+            if (!accStopped && logWatcher != null && logWatcher.running && (linkActive || aaWakeRunning || state == AP_ENABLED))
+                logWatcher.keepAlive(aaLogKeepMs);                    // 시동이 켜져 있는 동안 끊김 원인 기록을 이어 감
             if (accStopped) {
                 // 꺼져 있는 동안 계속 확인: 끄기가 실패했거나 누가 다시 켰으면 5초 간격으로 다시 끈다
                 if ((state == AP_ENABLED || state == AP_ENABLING || state == AP_FAILED)
@@ -761,33 +776,54 @@ public final class ApDaemon {
         return false;
     }
 
-    // AA 기록: 순정 AA 연결 단계가 찍히는 logcat 줄만 골라 핫스팟 로그에 옮긴다(폰 주소는 끝 두 자리만).
-    // 폰 블루투스 연결 줄("Bluetooth Connection is successed to")로 연결된 폰 주소도 알아낸다
-    static final String[] AA_LOG_TAGS = { "AAProjection:V", "PhoneProjection:V", "BTCMStateMachine:V", "GalReceiver:V", "GalReceiverService:V" };
+    // AA 기록: 순정 AA 연결 단계와 무선 연결 끊김 원인이 찍히는 logcat 줄만 골라 핫스팟 로그에 옮긴다.
+    // 폰 주소는 끝 두 자리만, 블루투스 기기 이름은 "폰" 으로 가린다. 시동이 켜져 있는 동안 계속 돈다(끊김 원인 기록)
+    static final String[] AA_LOG_TAGS = { "AAProjection:V", "PhoneProjection:V", "BTCMStateMachine:V", "BTCMService:V",
+                                          "GalReceiver:V", "GalReceiverService:V", "hostapd:V", "WifiMonitor:V" };
+    // 연결 단계(시동 직후 AA 가 붙을 때까지 모두 기록)
     static final String[] AA_LOG_KEYS = {
-        "Bluetooth Connection is successed", "Bluetooth is disconnected", "START_SPP_CONNECT_FOR_CONNECTIVITY", "onBTCMSppStatusChanged",
+        "Bluetooth Connection is successed", "Bluetooth Connection is failed", "Bluetooth is disconnected", "START_SPP_CONNECT_FOR_CONNECTIVITY",
+        "onBTCMSppStatusChanged", "btcmSetupConnectivityConnectionStatus", "onBTCMBusyStatusChanged", "connectivitySppConnect",
         "Sent WifiVersionRequest", "wirelessSupported = ", "getWiFiApMode", "return APMode.UNKNOWN", "isWifiApEnable = ",
         "requestWLDeviceReadyStatusUpdate", "PP Service is Running", "is not Ready Device", "isCheckReady ret = false",
-        "Sent start request", "MSG_WIFI_TRANSPORT_INIT retu", "Connection status STATUS_", "WifiTransport", "retry Wireless connection",
+        "Sent start request", "MSG_WIFI_TRANSPORT_INIT retu", "Connection status STATUS_", "onConnectedCallback", "retry Wireless connection",
         "ACTION_WIRELESS_SPP_CONNECT_TIMEOUT", "==> rfcommDisconnect", "onSppConnect", "Already AA", "connectivityConnectionTimeout",
-        "canStartConnection = false", "getWirelessConnection = false", "connectPP" };
+        "canStartConnection = false", "getWirelessConnection = false", "connectPP",
+        "AP-STA-", "excessive missing acks", "inactivity", "AP-DISABLED", "AP-ENABLED" };
+    // 주행 중(AA 가 붙은 뒤): 끊김 원인만
+    static final String[] LINK_LOG_KEYS = {
+        "AP-STA-", "excessive missing acks", "inactivity", "AP-DISABLED", "AP-ENABLED", "link down",
+        "Connection status STATUS_", "Sent start request", "onConnectedCallback", "ByeBye", "isconnect",
+        "timed out", "timeout", "Timeout", "reset by peer", "broken pipe", "keepalive", "keep-alive",
+        "Bluetooth Connection is successed", "Bluetooth Connection is failed", "onBTCMSppStatusChanged",
+        "requestWLDeviceReadyStatusUpdate", "is not Ready Device", "PP Service is Running" };
     static final java.util.regex.Pattern MAC_PATTERN = java.util.regex.Pattern.compile("([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}");
-    static final java.util.regex.Pattern BT_CONNECTED = java.util.regex.Pattern.compile("Bluetooth Connection is successed to.*?(([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})");
-    static long aaLogMaxMs = 300000; static int aaLogMaxLines = 400;
+    // 순정 로그는 주소 뒤쪽을 "6C:AC:C2:**:**:**" 처럼 가려서 찍는다 → 앞 세 바이트(제조사)만 쓸 수 있다
+    static final java.util.regex.Pattern BT_PREFIX = java.util.regex.Pattern.compile("([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}):([0-9A-Fa-f]{2}|\\*\\*)");
+    static final java.util.regex.Pattern BT_NAME_PAREN = java.util.regex.Pattern.compile("(successed to \\(|failed to \\(|disconnected \\()[^,()]{1,60},");
+    static final java.util.regex.Pattern BT_NAME_DEVICE = java.util.regex.Pattern.compile("device: .{1,60}? status:");
+    static final java.util.regex.Pattern BT_NAME_BRACKET = java.util.regex.Pattern.compile("requestWLDeviceReadyStatusUpdate \\[[^\\]]{1,60}\\]");
+    static long aaLogMaxMs = 300000, aaLogKeepMs = 180000, linkBudgetWindowMs = 1800000;
+    static int aaLogMaxLines = 400, linkBudgetLines = 150;
 
     static final class AaLogWatcher extends Thread {
-        volatile String btConnectedPhone = "";              // logcat 으로 본 마지막 블루투스 연결 폰(끊기면 "")
+        volatile String btConnectedPrefix = "";             // logcat 으로 본 마지막 블루투스 연결 폰의 주소 앞 세 바이트(끊기면 "")
         volatile long btConnectedAt = -1;                   // 그 줄을 읽은 때(데몬 시계)
         // 읽은 순서 번호(시작할 때 버퍼의 지난 줄부터 시간 순으로 읽음)로 사건의 앞뒤를 본다
-        volatile long seq, btConnectedSeq, readySentSeq, ppRunningSeq, startRequestSeq, notReadySeq;
-        volatile long ppRunningAt = -1;                     // "PP Service is Running"(AA 앱이 폰 프로젝션 시작을 확인)을 읽은 때
+        volatile long seq, btConnectedSeq, readySentSeq, ppRunningSeq, startRequestSeq, notReadySeq, stockConnectSeq, successSeq;
+        volatile long ppRunningAt = -1, readySentAt = -1;  // 그 줄을 읽은 때
         volatile long stopAt;
         volatile boolean running = true;
+        volatile boolean linkOnly;                          // true: 연결 단계가 끝나 끊김 원인 줄만 기록
         private Process process;
         AaLogWatcher() { super("aa-log"); setDaemon(true); stopAt = now() + aaLogMaxMs; }
         void stopSoon(long delayMs) { stopAt = Math.min(stopAt, now() + delayMs); }
+        void keepAlive(long delayMs) { stopAt = Math.max(stopAt, now() + delayMs); }
         public void run() {
-            int written = 0; String lastMessage = "";
+            int phaseWritten = 0, budgetWritten = 0, repeats = 0;
+            long budgetStart = now();
+            String lastBody = "";
+            boolean budgetNoticed = false;
             try {
                 List<String> command = new ArrayList<String>();
                 command.add("logcat"); command.add("-v"); command.add("time");
@@ -804,20 +840,30 @@ public final class ApDaemon {
                 BufferedReader lines = new BufferedReader(new InputStreamReader(process.getInputStream()), 4096);
                 String line;
                 while ((line = lines.readLine()) != null && now() < stopAt) {
-                    String key = null;
-                    for (String candidate : AA_LOG_KEYS) if (line.indexOf(candidate) >= 0) { key = candidate; break; }
-                    if (key == null) continue;
+                    boolean phaseKey = false, linkKey = false;
+                    for (String candidate : AA_LOG_KEYS) if (line.indexOf(candidate) >= 0) { phaseKey = true; break; }
+                    for (String candidate : LINK_LOG_KEYS) if (line.indexOf(candidate) >= 0) { linkKey = true; break; }
+                    if (!phaseKey && !linkKey) continue;
                     seq++;
-                    java.util.regex.Matcher connected = BT_CONNECTED.matcher(line);
-                    if (connected.find()) { btConnectedPhone = normalizeBtAddress(connected.group(1)); btConnectedAt = now(); btConnectedSeq = seq; }
-                    else if (line.indexOf("Bluetooth is disconnected") >= 0) btConnectedPhone = "";
-                    else if (line.indexOf("send requestWLDeviceReadyStatusUpdate") >= 0 && (line.trim().endsWith(" 1") || line.trim().endsWith("(1)"))) readySentSeq = seq;   // AA 앱이 "준비 1" 보냄
-                    else if (line.indexOf("PP Service is Running") >= 0) { ppRunningSeq = seq; ppRunningAt = now(); }
-                    else if (line.indexOf("Sent start request") >= 0) startRequestSeq = seq;                 // 폰에 Wi-Fi 연결 요청을 보냄
-                    else if (line.indexOf("is not Ready Device") >= 0) notReadySeq = seq;
+                    noteEvent(line);
+                    if (linkOnly ? !linkKey : !phaseKey) continue;
                     String message = cleanLogLine(line);
-                    if (message.equals(lastMessage) || written >= aaLogMaxLines) continue;
-                    lastMessage = message; written++;
+                    int space = message.indexOf(' ');
+                    String body = space > 0 ? message.substring(space + 1) : message;   // 시각을 뺀 본문으로 반복을 가린다
+                    if (body.equals(lastBody)) { repeats++; continue; }
+                    if (repeats > 0) { log("[AA 기록] (앞 줄 " + repeats + "번 더)"); repeats = 0; }
+                    lastBody = body;
+                    if (!linkOnly) {
+                        if (phaseWritten >= aaLogMaxLines) continue;
+                        phaseWritten++;
+                    } else {
+                        if (now() - budgetStart >= linkBudgetWindowMs) { budgetStart = now(); budgetWritten = 0; budgetNoticed = false; }
+                        if (budgetWritten >= linkBudgetLines) {
+                            if (!budgetNoticed) { log("[AA 기록] (줄이 많아 " + (linkBudgetWindowMs / 60000) + "분 동안 더 적지 않음)"); budgetNoticed = true; }
+                            continue;
+                        }
+                        budgetWritten++;
+                    }
                     log("[AA 기록] " + message);
                 }
             } catch (Throwable unavailable) {
@@ -827,8 +873,30 @@ public final class ApDaemon {
                 if (process != null) process.destroy();
             }
         }
+        private void noteEvent(String line) {
+            if (line.indexOf("Bluetooth Connection is successed to") >= 0) {
+                java.util.regex.Matcher prefix = BT_PREFIX.matcher(line.substring(line.indexOf("successed to")));
+                btConnectedPrefix = prefix.find() ? prefix.group(1).toUpperCase() : "?";
+                btConnectedAt = now(); btConnectedSeq = seq;
+            } else if (line.indexOf("Bluetooth is disconnected") >= 0 && line.indexOf("AUDIO_ONLY") < 0) {
+                btConnectedPrefix = "";                     // 음악(A2DP)만 끊긴 것은 폰이 떠난 게 아님(AA 가 소리를 가져감)
+            } else if (line.indexOf("send requestWLDeviceReadyStatusUpdate") >= 0 && (line.trim().endsWith(" 1") || line.trim().endsWith("(1)"))) {
+                readySentSeq = seq; readySentAt = now();     // AA 앱(GPM)이 폰 프로젝션에 "준비 1" 보냄
+            } else if (line.indexOf("PP Service is Running") >= 0) {
+                ppRunningSeq = seq; ppRunningAt = now();
+            } else if (line.indexOf("Sent start request") >= 0) {
+                startRequestSeq = seq;                      // 폰에 Wi-Fi 연결 요청을 보냄
+            } else if (line.indexOf("is not Ready Device") >= 0) {
+                notReadySeq = seq;
+            } else if (line.indexOf("[PP -> AA] connectPP") >= 0) {
+                stockConnectSeq = seq;                      // 폰 프로젝션이 스스로 연결을 시작함
+            } else if (line.indexOf("Connection status STATUS_SUCCESS") >= 0) {
+                successSeq = seq;
+            }
+        }
     }
-    // "12-24 15:21:16.526 I/PhoneProjection( 1234): 글" → "15:21:16.526 PhoneProjection: 글", 폰 주소는 끝 두 자리만, 220자까지
+    // "12-24 15:21:16.526 I/PhoneProjection( 1234): 글" → "15:21:16.526 PhoneProjection: 글"
+    // 폰 주소는 끝 두 자리만, 블루투스 기기 이름은 "폰", 220자까지
     static String cleanLogLine(String line) {
         String text = line;
         int level = text.indexOf('/');
@@ -844,27 +912,33 @@ public final class ApDaemon {
         StringBuffer masked = new StringBuffer();
         while (mac.find()) { String found = mac.group(); mac.appendReplacement(masked, "..:" + found.substring(found.length() - 5).toUpperCase()); }
         mac.appendTail(masked);
-        String result = masked.toString().trim();
+        String result = masked.toString();
+        result = BT_NAME_PAREN.matcher(result).replaceAll("$1폰,");
+        result = BT_NAME_DEVICE.matcher(result).replaceAll("device: 폰 status:");
+        result = BT_NAME_BRACKET.matcher(result).replaceAll("requestWLDeviceReadyStatusUpdate [폰]");
+        result = result.trim();
         return result.length() > 220 ? result.substring(0, 220) + "…" : result;
     }
-
     // 지금 블루투스로 붙어 있는 기기 주소들
     static List<String> connectedBtDevices(SystemInterface projection, AaLogWatcher watcher) {
         List<String> devices = new ArrayList<String>();
-        if (watcher != null && watcher.btConnectedPhone.length() > 0) devices.add(watcher.btConnectedPhone);
         for (String getter : BT_DEVICE_GETTERS) {
             String address = normalizeBtAddress(projection.text(getter));
             if (address.length() > 0 && !devices.contains(address)) devices.add(address);
         }
         return devices;
     }
-    // 연결할 폰: AA 기록(자동 연결 켜짐) 중 블루투스에 붙은 것, 없으면 기록의 첫 폰(마지막 연결 폰).
+    // 연결할 폰: AA 기록(자동 연결 켜짐) 중 블루투스에 붙은 것(순정 조회 → logcat 의 주소 앞 세 바이트), 없으면 기록의 첫 폰(마지막 연결 폰).
     // 블루투스 확인은 필수가 아니다 — 폰이 아직 준비되지 않았으면 AA 앱(GPM)이 연결 요청을 그냥 무시한다.
-    // 기록을 못 읽었으면(null) 블루투스 첫 기기(통화 프로필 우선), 그것도 없으면 null
-    static String pickAaPhone(List<String> aaPhones, List<String> btDevices) {
+    // 기록을 못 읽었으면(null) 순정 조회의 첫 기기(통화 프로필 우선), 그것도 없으면 null
+    static String pickAaPhone(List<String> aaPhones, List<String> btDevices, String btPrefix) {
         if (aaPhones == null) return btDevices.isEmpty() ? null : btDevices.get(0);
         for (String phone : aaPhones) if (btDevices.contains(phone)) return phone;
+        if (btPrefix != null && btPrefix.length() == 8) for (String phone : aaPhones) if (phone.startsWith(btPrefix)) return phone;
         return aaPhones.isEmpty() ? null : aaPhones.get(0);
+    }
+    static boolean phoneOnBluetooth(String phone, List<String> btDevices, AaLogWatcher watcher) {
+        return phone != null && (btDevices.contains(phone) || (watcher != null && watcher.btConnectedPrefix.length() == 8 && phone.startsWith(watcher.btConnectedPrefix)));
     }
     // 진단 한 줄: 순정 조회값(블루투스 4종·무선 연결 상태·폰 준비 상태)과 logcat 으로 본 블루투스 폰
     static String aaDiagnostics(SystemInterface projection, AaLogWatcher watcher, String phone) {
@@ -875,7 +949,7 @@ public final class ApDaemon {
             String address = normalizeBtAddress(raw);
             text.append(' ').append(labels[index]).append('=').append(address.length() > 0 ? maskBtAddress(address) : (raw.length() == 0 ? "-" : "?"));
         }
-        text.append(" / logcat 블루투스=").append(watcher != null && watcher.btConnectedPhone.length() > 0 ? maskBtAddress(watcher.btConnectedPhone) : "-");
+        text.append(" / logcat 블루투스=").append(watcher != null && watcher.btConnectedPrefix.length() > 0 ? (watcher.btConnectedPrefix.length() == 8 ? "붙음" : "붙음(주소 모름)") : "-");
         try { Object state = projection.call("getWirelessConnectState", new Class<?>[0]); text.append(" / 무선연결상태=").append(state); } catch (Throwable unknown) { text.append(" / 무선연결상태=?"); }
         if (phone != null) {
             try { Object ready = projection.call("isWLDeviceReadyState", new Class<?>[] { String.class, String.class }, phone, null); text.append(" / 폰 준비=").append(ready); }
@@ -947,11 +1021,11 @@ public final class ApDaemon {
         return failed.toString();
     }
 
-    // 부팅 완료 때: AA 기록을 미리 켜고(놓친 "준비" 신호·폰 블루투스 연결을 앞서 봐 둠), 순정 AA 설정·폰 기록을 미리 읽는다
+    // 부팅 완료 때: AA 기록(logcat)을 켜고(놓친 "준비" 신호·폰 블루투스 연결·끊김 원인을 봐 둠),
+    // AA 깨우기가 켜져 있으면 순정 AA 설정·폰 기록을 미리 읽는다
     void startAaPrefetch() {
+        ensureLogWatcher();
         if (new File(root + AA_WAKE_OFF).exists()) return;
-        AaLogWatcher watcher = new AaLogWatcher();
-        aaWatcher = watcher; watcher.start();
         Thread prefetch = new Thread("aa-prefetch") { public void run() {
             try {
                 aaSettingPrefetched = exec("settings", "get", "system", "androidauto_information").trim();
@@ -960,6 +1034,12 @@ public final class ApDaemon {
             finally { aaPrefetchDone = true; }
         } };
         prefetch.setDaemon(true); aaPrefetchThread = prefetch; prefetch.start();
+    }
+    // AA 기록이 돌고 있지 않으면 새로 켠다(시동 주기마다). 새로 켠 기록도 버퍼의 지난 줄부터 읽는다
+    AaLogWatcher ensureLogWatcher() {
+        AaLogWatcher watcher = aaWatcher;
+        if (watcher == null || !watcher.running) { watcher = new AaLogWatcher(); aaWatcher = watcher; watcher.start(); }
+        return watcher;
     }
 
     // 핫스팟 준비 완료 때 감시 루프가 부른다(시동 한 번에 1회, 따로 스레드)
@@ -978,40 +1058,27 @@ public final class ApDaemon {
     }
 
     // AA 깨우기 순서. manual: 시동 확인·순정 유예 없이 바로(시험용 aa-wake 모드)
-    //   콜드 부팅 때 폰은 폰 프로젝션 앱보다 먼저 블루투스로 무선 준비를 마치고, AA 앱(GPM)이 보낸 "준비" 신호를
-    //   아직 뜨지 않은 폰 프로젝션이 놓친다(순정은 다시 보내지 않음). 폰 프로젝션이 그 신호를 받았다면
-    //   할 일(PPManager.connectPP(2, 폰 주소))을 우리가 대신 부른다.
+    //   콜드 부팅 때 폰이 블루투스로 붙으면 AA 앱(GPM)이 폰 프로젝션에 "준비 1" 신호를 보내는데, 폰 프로젝션이 아직
+    //   뜨지 않았으면 그 신호를 놓치고 순정은 다시 보내지 않는다. 폰 프로젝션이 그 신호를 받았다면 할 일
+    //   (PPManager.connectPP(2, 폰 주소))을 우리가 대신 부른다. 폰이 준비되기 전 요청은 소용없으므로 신호를 기다린다.
     void aaWakeSequence(String why, boolean manual) {
         aaWakeResult = "진행 중";
         log("AA 깨우기: 시작(" + why + ")");
-        AaLogWatcher watcher = aaWatcher;                             // 부팅 때 켠 기록이 살아 있으면 그대로(놓친 신호까지 봐 둠)
-        if (watcher == null || !watcher.running) { watcher = new AaLogWatcher(); aaWatcher = watcher; watcher.start(); }
-        try { aaWakeSteps(manual, watcher); }
-        finally { watcher.stopSoon(60000); }                          // 결과 뒤 1분 더 기록하고 멈춤
+        AaLogWatcher watcher = ensureLogWatcher();
+        aaWakeSteps(manual, watcher);
     }
 
     private void aaWakeSteps(boolean manual, AaLogWatcher watcher) {
-        // 1) 순정 프로젝션 서비스와 AA 수신기(GPM)가 떠서 자리 잡을 때까지
-        long waitStart = now(), readySince = -1;
-        SystemInterface projection = null;
-        while (true) {
+        // 1) 순정 프로젝션 서비스(바인더)
+        long waitStart = now();
+        SystemInterface projection;
+        while ((projection = SystemInterface.get(PP_SERVICE, PP_INTERFACE)) == null) {
             if (stopRequested()) { aaWakeFinish("그만둠", "패키지 삭제 진행 — 그만둠"); return; }
-            projection = SystemInterface.get(PP_SERVICE, PP_INTERFACE);
-            boolean processesUp = processRunning(PP_PROCESS) && processRunning(GPM_PROCESS);
-            if (projection != null && processesUp) { if (readySince < 0) readySince = now(); }
-            else readySince = -1;
-            if (projection != null && watcher.ppRunningAt >= 0 && now() - watcher.ppRunningAt >= aaRunningSettleMs) {
-                log("AA 깨우기: 폰 프로젝션 시작 확인(PP Service is Running)"); break;
-            }
-            if (readySince >= 0 && (manual || now() - readySince >= aaServiceSettleMs)) break;
-            if (now() - waitStart >= aaServiceWaitMs) {
-                if (projection != null) { log("AA 깨우기: AA 수신기 프로세스를 확인하지 못함 — 서비스만 보고 진행"); break; }
-                aaWakeFinish("서비스 없음", "순정 프로젝션 서비스(" + PP_SERVICE + ")를 찾지 못해 그만둠"); return;
-            }
+            if (now() - waitStart >= aaServiceWaitMs) { aaWakeFinish("서비스 없음", "순정 프로젝션 서비스(" + PP_SERVICE + ")를 찾지 못해 그만둠"); return; }
             sleep(aaPollMs);
         }
         if (aaSessionActive(projection)) { aaWakeFinish("이미 연결됨", "AA 가 이미 연결됨 — 할 일 없음"); return; }
-        // 2) 순정 AA 설정
+        // 2) 순정 AA 설정, 연결할 폰(순정 기록에서 자동 연결이 켜진 AA 폰)
         Thread prefetch = aaPrefetchThread;
         if (prefetch != null && !aaPrefetchDone) { try { prefetch.join(5000); } catch (InterruptedException ignored) { } }
         boolean usePrefetch = aaPrefetchDone && prefetch != null && !manual;
@@ -1019,76 +1086,157 @@ public final class ApDaemon {
         String aaSetting = usePrefetch && aaSettingPrefetched != null ? aaSettingPrefetched
                 : exec("settings", "get", "system", "androidauto_information").trim();
         if ("0".equals(aaSetting)) { aaWakeFinish("AA 설정 꺼짐", "순정 설정에서 Android Auto 가 꺼져 있어 하지 않음"); return; }
-        // 3) 연결할 폰: 순정 기록에서 자동 연결이 켜진 AA 폰(블루투스에 붙은 것 우선, 없으면 마지막 연결 폰)
         List<String> aaPhones = usePrefetch && aaPhonesPrefetched != null ? aaPhonesPrefetched : loadAutoConnectAaPhones();
         if (aaPhones == null) log("AA 깨우기: 순정 폰 기록을 읽지 못함 — 블루투스로 붙은 폰으로 시도");
         else if (aaPhones.isEmpty()) { aaWakeFinish("대상 없음", "자동 연결이 켜진 AA 폰 기록이 없어 하지 않음"); return; }
-        List<String> btDevices = connectedBtDevices(projection, watcher);
-        String phone = pickAaPhone(aaPhones, btDevices);
-        log("AA 깨우기: " + aaDiagnostics(projection, watcher, phone));
-        if (phone == null) {                                          // 기록을 못 읽은 경우만: 블루투스로 붙는 폰을 기다림
-            log("AA 깨우기: 폰이 블루투스로 붙기를 기다림(최대 " + (aaPhoneWaitMs / 1000) + "초)");
-            long phoneWaitStart = now();
-            while ((phone = pickAaPhone(aaPhones, connectedBtDevices(projection, watcher))) == null) {
-                if (aaSessionActive(projection)) { aaWakeFinish("연결됨(순정)", "순정이 스스로 AA 를 연결함"); return; }
-                String blocker = aaWakeBlocker(manual);
-                if (blocker != null) { aaWakeFinish("그만둠", blocker + " — 그만둠"); return; }
-                if (now() - phoneWaitStart >= aaPhoneWaitMs) { aaWakeFinish("폰 없음", "블루투스로 붙은 폰이 없어 그만둠"); return; }
-                sleep(aaPollMs);
+        log("AA 깨우기: " + aaDiagnostics(projection, watcher, pickAaPhone(aaPhones, connectedBtDevices(projection, watcher), watcher.btConnectedPrefix)));
+        boolean logcatWorks = watcher.running || watcher.seq > 0;
+        if (manual || !logcatWorks) { aaWakeBlind(manual, watcher, projection, aaPhones); return; }
+        // 3) 폰이 블루투스로 붙어 AA 앱이 "준비 1"을 보내기를 기다린다(이 차에서 부팅 뒤 40~80초).
+        //    준비 신호가 폰 프로젝션 시작보다 먼저 왔으면(놓침) 시작 0.5초 뒤 바로, 뒤에 왔으면 순정에 4초를 주고 요청
+        log("AA 깨우기: 폰이 블루투스로 붙어 AA 준비 신호가 오기를 기다림(최대 " + (aaPhoneWaitMs / 1000) + "초) — 신호를 놓치면 바로 연결 요청");
+        SystemInterface mode = SystemInterface.get(MODE_SERVICE, MODE_INTERFACE);
+        long eventWaitStart = now(), handledReadySeq = 0;
+        int attempts = 0;
+        boolean sppAsked = false, stockLogged = false;
+        while (true) {
+            if (aaSessionActive(projection)) {
+                if (attempts > 0) aaWakeFinish("연결됨", "AA 연결됨(연결 요청 " + attempts + "회째)");
+                else aaWakeFinish("연결됨(순정)", "순정이 스스로 AA 를 연결함");
+                return;
+            }
+            String blocker = aaWakeBlocker(manual);
+            if (blocker != null) { aaWakeFinish("그만둠", blocker + " — 그만둠"); return; }
+            if (now() - eventWaitStart >= aaPhoneWaitMs) {
+                if (watcher.readySentSeq == 0) aaWakeFinish("폰 없음", (aaPhoneWaitMs / 1000) + "초 동안 폰의 AA 준비 신호가 없어 그만둠(폰 블루투스 연결이 안 됨)");
+                else aaWakeFinish("연결 안 됨", "연결되지 않음 — 이번 시동에는 더 시도하지 않음");
+                return;
+            }
+            long readySeq = watcher.readySentSeq, runningSeq = watcher.ppRunningSeq;
+            if (readySeq > handledReadySeq) {
+                long after = Math.max(readySeq, runningSeq);
+                boolean stockStarted = watcher.stockConnectSeq > after || watcher.startRequestSeq > after;
+                boolean missed = runningSeq > readySeq;               // 준비 신호가 폰 프로젝션 시작보다 먼저 → 놓침
+                long sinceSignal = now() - (missed ? watcher.ppRunningAt : watcher.readySentAt);
+                boolean act;
+                if (stockStarted) {
+                    act = false; handledReadySeq = readySeq;
+                    if (!stockLogged) { log("AA 깨우기: 순정이 연결을 시작함 — 결과를 기다림"); stockLogged = true; }
+                } else if (runningSeq == 0) {
+                    act = now() - watcher.readySentAt >= 10000 && processRunning(PP_PROCESS);   // 시작 줄을 못 본 경우
+                } else act = missed ? sinceSignal >= aaRunningSettleMs : sinceSignal >= aaStockGraceMs;
+                if (act) {
+                    handledReadySeq = readySeq;
+                    String busy; long busyStart = now(); boolean busyLogged = false;
+                    while ((busy = aaBusyReason(projection, mode)) != null && now() - busyStart < aaBusyWaitMs) {
+                        if (!busyLogged) { log("AA 깨우기: " + busy + " — 끝나면 시도"); busyLogged = true; }
+                        sleep(aaPollMs);
+                    }
+                    if (aaSessionActive(projection)) continue;
+                    if (attempts >= aaMaxConnects) { aaWakeFinish("연결 안 됨", "연결 요청 " + attempts + "회로 연결되지 않음 — 그만둠"); return; }
+                    String phone = pickAaPhone(aaPhones, connectedBtDevices(projection, watcher), watcher.btConnectedPrefix);
+                    if (phone == null) { log("AA 깨우기: 연결할 폰 주소를 모름 — 순정에 맡김"); continue; }
+                    log("AA 깨우기: " + (missed ? "폰 프로젝션이 AA 앱의 준비 신호를 놓침 — 바로 연결 요청"
+                                                  : "준비 신호 뒤 " + (aaStockGraceMs / 1000) + "초 동안 순정이 연결하지 않음 — 연결 요청"));
+                    long seqBefore = watcher.seq;
+                    attempts++;
+                    if (aaConnectPP(projection, phone, attempts) && aaWatchAfterConnect(projection, watcher, seqBefore)) {
+                        aaWakeFinish("연결됨", "AA 연결됨(연결 요청 " + attempts + "회째)"); return;
+                    }
+                    if (watcher.notReadySeq > seqBefore && !sppAsked) {   // AA 앱이 채널이 없다고 함 → 블루투스 채널 다시 요청, 새 준비 신호를 기다림
+                        sppAsked = true;
+                        try { projection.call("requestConnectSPP", new Class<?>[] { String.class }, phone); log("AA 깨우기: 폰과의 블루투스 채널(SPP) 다시 요청 — 새 준비 신호를 기다림"); }
+                        catch (Throwable failed) { log("AA 깨우기: requestConnectSPP 호출 실패 — " + rootCause(failed)); }
+                    }
+                }
+            }
+            sleep(aaPollMs);
+        }
+    }
+
+    // logcat 을 못 읽는 경우(또는 수동 시험): 신호 없이 연결 요청 → 안 되면 블루투스 채널 다시 요청 → 1회 더
+    private void aaWakeBlind(boolean manual, AaLogWatcher watcher, SystemInterface projection, List<String> aaPhones) {
+        String phone = pickAaPhone(aaPhones, connectedBtDevices(projection, watcher), watcher.btConnectedPrefix);
+        if (phone == null) { aaWakeFinish("폰 없음", "연결할 폰을 찾지 못함"); return; }
+        if (!manual) log("AA 깨우기: logcat 을 읽지 못해 신호 없이 시도");
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            String blocker = aaWakeBlocker(manual);
+            if (blocker != null) { aaWakeFinish("그만둠", blocker + " — 그만둠"); return; }
+            if (aaSessionActive(projection)) { aaWakeFinish("연결됨(순정)", "순정이 스스로 AA 를 연결함"); return; }
+            long seqBefore = watcher.seq;
+            if (!aaConnectPP(projection, phone, attempt)) { aaWakeFinish("호출 실패", "순정 프로젝션 호출이 안 돼 그만둠"); return; }
+            if (aaWatchAfterConnect(projection, watcher, seqBefore)) { aaWakeFinish("연결됨", "AA 연결됨(연결 요청 " + attempt + "회째)"); return; }
+            if (attempt == 1) {
+                try { projection.call("requestConnectSPP", new Class<?>[] { String.class }, phone); log("AA 깨우기: 폰과의 블루투스 채널(SPP) 다시 요청"); }
+                catch (Throwable failed) { log("AA 깨우기: requestConnectSPP 호출 실패 — " + rootCause(failed)); }
+                if (aaWaitSession(projection, manual ? 0 : aaSppWaitMs)) { aaWakeFinish("연결됨", "AA 연결됨(블루투스 채널 다시 요청 뒤)"); return; }
             }
         }
-        boolean onBluetooth = connectedBtDevices(projection, watcher).contains(phone);
-        // 놓친 신호: AA 앱이 "준비 1"을 폰 프로젝션 시작 전에 보냄 → 순정은 스스로 연결하지 않으니 바로(0.5초)
-        boolean missedReady = watcher.readySentSeq > 0 && watcher.ppRunningSeq > watcher.readySentSeq;
-        // 폰 프로젝션이 뜬 뒤에 블루투스로 붙은 폰: 순정이 신호를 받아 지금 스스로 연결하는 중일 수 있어 더 기다린다
-        // (줄의 순서로 본다. 기록을 켤 때 버퍼의 지난 줄을 한꺼번에 읽으므로 읽은 시각으로는 판단하지 않음)
-        boolean justConnected = watcher.btConnectedSeq > 0 && phone.equals(watcher.btConnectedPhone) && watcher.btConnectedSeq > watcher.ppRunningSeq;
-        long graceMs = manual ? 0 : (missedReady && !justConnected ? aaGraceMissedMs : (justConnected ? aaGraceNewPhoneMs : aaGraceConnectedMs));
-        log("AA 깨우기: 폰 " + maskBtAddress(phone) + (onBluetooth ? " 블루투스 연결 확인" : " (블루투스 연결은 확인 못 함 — 마지막 연결 폰으로 시도)")
-                + (missedReady ? ", 폰 프로젝션이 AA 앱의 준비 신호를 놓침" : "") + (justConnected ? ", 방금 블루투스로 붙음" : "")
-                + " — " + String.format("%.1f", graceMs / 1000.0) + "초 동안 순정이 스스로 연결하는지 지켜봄");
-        if (graceMs > 0 && aaWaitSession(projection, graceMs)) { aaWakeFinish("연결됨(순정)", "순정이 스스로 AA 를 연결함"); return; }
-        // 4) 통화·후진 중이면 끝날 때까지(최대 60초)
-        SystemInterface mode = SystemInterface.get(MODE_SERVICE, MODE_INTERFACE);
-        long busyStart = now(); String busy;
-        boolean busyLogged = false;
-        while ((busy = aaBusyReason(projection, mode)) != null) {
-            if (!busyLogged) { log("AA 깨우기: " + busy + " — 끝나면 시도(최대 " + (aaBusyWaitMs / 1000) + "초)"); busyLogged = true; }
-            if (now() - busyStart >= aaBusyWaitMs) { aaWakeFinish("그만둠", busy + "이 계속되어 그만둠"); return; }
-            sleep(aaPollMs);
+        aaWakeFinish("연결 안 됨", "연결되지 않음 — 이번 시동에는 더 시도하지 않음");
+    }
+
+    // ---------------------------------------------------------------- AA 연결 감시(끊김 기록)
+    // 무선 AA 세션(TCP 40515·7000)이 생기고 끊기는 때를 기록한다. 시동이 켜져 있고 핫스팟이 켜진 채 끊기면 "끊김"으로 세고,
+    // 그때의 커널 메시지(동글·USB·wlan0)를 같이 남긴다(커널 버퍼는 오래 달리면 덮여 사라지므로)
+    private boolean linkActive;
+    private long logWatcherStartedAt = -1;
+    private long linkSince = -1, linkLostAt = -1, linkKernelMark = -1;
+    private volatile int linkDrops;
+    private volatile String linkState = "없음";
+    static long linkLostConfirmMs = 3000;
+    void trackLink(long time, int state) {
+        boolean active = projectionActive();
+        if (active) {
+            linkLostAt = -1;
+            if (!linkActive) {
+                linkActive = true; linkSince = time; linkState = "연결됨";
+                log("AA 연결 시작" + (linkDrops > 0 ? "(다시 붙음, 이번 시동 끊김 " + linkDrops + "회)" : "") + " — 부팅 뒤 " + uptimeSeconds() + "초");
+                String result = aaWakeResult;
+                if (!aaWakeRunning && !result.startsWith("연결됨") && !result.equals("이미 연결됨")) aaWakeResult = "연결됨(순정)";
+                AaLogWatcher watcher = aaWatcher;
+                if (watcher != null) watcher.keepAlive(aaLogKeepMs);
+            }
+            AaLogWatcher watcher = aaWatcher;                         // 연결 1분 뒤부터는 끊김 원인 줄만
+            if (watcher != null && !watcher.linkOnly && time - linkSince >= 60000 && !aaWakeRunning) watcher.linkOnly = true;
+            return;
         }
-        // 5) connectPP 1회 → 30초 지켜봄
-        String blocker = aaWakeBlocker(manual);
-        if (blocker != null) { aaWakeFinish("그만둠", blocker + " — 그만둠"); return; }
-        if (aaSessionActive(projection)) { aaWakeFinish("연결됨(순정)", "순정이 스스로 AA 를 연결함"); return; }
-        long seqBeforeCall = watcher.seq;
-        if (!aaConnectPP(projection, phone, 1)) { aaWakeFinish("호출 실패", "순정 프로젝션 호출이 안 돼 그만둠"); return; }
-        if (aaWatchAfterConnect(projection, watcher, seqBeforeCall)) { aaWakeFinish("연결됨", "AA 연결됨(connectPP 1회째)"); return; }
-        log("AA 깨우기: " + aaDiagnostics(projection, watcher, phone));
-        // 6) 폰과의 AA 블루투스 채널이 끊겼을 수 있다 → SPP(블루투스 채널) 다시 요청 1회, 준비되면 connectPP 1회 더
-        blocker = aaWakeBlocker(manual);
-        if (blocker != null) { aaWakeFinish("그만둠", blocker + " — 그만둠"); return; }
-        try {
-            projection.call("requestConnectSPP", new Class<?>[] { String.class }, phone);
-            log("AA 깨우기: 연결되지 않음 — 폰과의 블루투스 채널(SPP) 다시 요청");
-        } catch (Throwable failed) { log("AA 깨우기: requestConnectSPP 호출 실패 — " + rootCause(failed)); }
-        long sppStart = now();
-        while (now() - sppStart < aaSppWaitMs) {
-            if (aaSessionActive(projection)) { aaWakeFinish("연결됨", "AA 연결됨(블루투스 채널 다시 요청 뒤)"); return; }
-            try {
-                Object ready = projection.call("isWLDeviceReadyState", new Class<?>[] { String.class, String.class }, phone, null);
-                if (Boolean.TRUE.equals(ready) && now() - sppStart >= 2000) { log("AA 깨우기: 폰 무선 연결 준비됨"); break; }
-            } catch (Throwable unknown) { }
-            sleep(aaPollMs);
+        if (!linkActive) return;
+        if (linkLostAt < 0) { linkLostAt = time; return; }           // 잠깐 안 보인 것일 수 있어 3초 확인
+        if (time - linkLostAt < linkLostConfirmMs) return;
+        linkActive = false;
+        long heldSeconds = (linkLostAt - linkSince) / 1000;
+        String held = heldSeconds >= 60 ? (heldSeconds / 60) + "분 " + (heldSeconds % 60) + "초" : heldSeconds + "초";
+        if (accStopped || stopRequested()) { linkState = "없음"; log("AA 연결 끝남(시동 꺼짐, " + held + " 유지)"); return; }
+        if (state != AP_ENABLED) { linkState = "끊김"; log("AA 연결 끊김 — 핫스팟 상태 " + state + "(" + held + " 유지)"); }
+        else { linkState = "끊김"; linkDrops++; log("AA 연결 끊김(이번 시동 " + linkDrops + "회째, " + held + " 유지) — 핫스팟은 켜짐, wlan0 " + (ourWlan() ? "있음" : "없음")); }
+        logKernelAroundDrop();
+        AaLogWatcher watcher = ensureLogWatcher();                    // 다시 붙는 과정도 기록
+        watcher.keepAlive(aaLogKeepMs);
+    }
+    // 커널 메시지 중 동글·USB·wlan0 줄(지난번 기록 뒤 것, 최대 12줄)
+    void logKernelAroundDrop() {
+        String[] lines = exec("dmesg").split("\n");
+        List<String> picked = new ArrayList<String>();
+        long newestMark = linkKernelMark;
+        for (String line : lines) {
+            String lower = line.toLowerCase();
+            if (!(lower.contains("wlan0") || lower.contains("rtl8") || lower.contains("rtw_") || lower.contains("usb 1-1")
+                  || lower.contains("dwc_otg") || lower.contains("usb disconnect") || lower.contains("reset high-speed"))) continue;
+            long mark = kernelMark(line);
+            if (mark >= 0 && mark <= linkKernelMark) continue;
+            if (mark > newestMark) newestMark = mark;
+            picked.add(line.trim());
         }
-        if (aaWaitSession(projection, manual ? 0 : 5000)) { aaWakeFinish("연결됨", "AA 연결됨(블루투스 채널 다시 요청 뒤)"); return; }
-        blocker = aaWakeBlocker(manual);
-        if (blocker != null) { aaWakeFinish("그만둠", blocker + " — 그만둠"); return; }
-        if (aaBusyReason(projection, mode) != null) { aaWakeFinish("그만둠", "통화·후진 중이라 마지막 시도를 하지 않음"); return; }
-        long seqBeforeSecond = watcher.seq;
-        if (aaConnectPP(projection, phone, 2) && aaWatchAfterConnect(projection, watcher, seqBeforeSecond)) { aaWakeFinish("연결됨", "AA 연결됨(connectPP 2회째)"); return; }
-        log("AA 깨우기: " + aaDiagnostics(projection, watcher, phone));
-        aaWakeFinish("연결 안 됨", "연결되지 않음 — 이번 시동에는 더 시도하지 않음(휴대폰에서 AA 를 다시 열거나 블루투스를 다시 연결해 보세요)");
+        linkKernelMark = newestMark;
+        int from = Math.max(0, picked.size() - 12);
+        if (picked.isEmpty()) log("  커널 메시지: 동글·USB·wlan0 관련 새 줄 없음");
+        for (int index = from; index < picked.size(); index++) log("  커널: " + (picked.get(index).length() > 200 ? picked.get(index).substring(0, 200) : picked.get(index)));
+    }
+    // "<6>[  684.759534] ..." → 684759 (밀리초), 못 읽으면 -1
+    static long kernelMark(String line) {
+        int open = line.indexOf('['), close = line.indexOf(']');
+        if (open < 0 || close < open) return -1;
+        try { return (long) (Double.parseDouble(line.substring(open + 1, close).trim()) * 1000); } catch (Exception notStamp) { return -1; }
     }
 
     // ---------------------------------------------------------------- 상태(상태 앱용, 비밀 값 없음)
@@ -1122,6 +1270,7 @@ public final class ApDaemon {
             .append(" clients=").append(clientCount()).append(" hal_gated=").append(gated ? 1 : 0).append('\n');
         text.append("acc_off=").append(known ? (off ? "1" : "0") : "?").append(" acc_from=").append(accSource.replace(' ', '_')).append('\n');
         text.append("aa_wake=").append(aaWakeResult.replace(' ', '_')).append('\n');
+        text.append("aa_link=").append(linkState.replace(' ', '_')).append(" aa_drops=").append(linkDrops).append('\n');
         return text.toString();
     }
 

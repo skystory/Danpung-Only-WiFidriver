@@ -72,3 +72,10 @@ log/
 *~
 *.patch
 
+
+# 더 쓰지 않는 예전 파일(남아 있어도 저장소에 넣지 않음)
+driver-only/bin/usbap
+driver-only/src/usbap.c
+driver-only/src/driver-patches/jmk-gpl/
+driver-only/modules/tcc897x/
+driver-only/modules/tcc803x/

@@ -162,7 +162,11 @@ hal_tick() {
             hal_was_loaded=0; hal_dropped=0; hal_absent_since=''; hal_fail_count=0
             # 아래로 이어져 대역 모듈을 바로 올린다
         else
-            say_once realbcmdhd "순정 bcmdhd 드라이버가 올라가 있음(내장 칩 차?) — 대역 모듈을 쓰지 않음"
+            if [ $hal_stub_used -eq 1 ]; then
+                say_once realbcmdhd "동글이 빠진 사이 순정 HAL 이 순정 bcmdhd 를 올림 — 동글을 다시 꽂으면 대역 모듈로 바꿈"
+            else
+                say_once realbcmdhd "순정 bcmdhd 드라이버가 올라가 있음(내장 칩 차?) — 대역 모듈을 쓰지 않음"
+            fi
             return 0
         fi
     fi

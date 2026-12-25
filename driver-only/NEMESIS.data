@@ -2,11 +2,14 @@
 version=1.2
 id=Danpung-Only-WiFidriver
 name=단풍전용와이파이드라이버
-type=application
-package-version=2.7.1
-short-desc="단풍 무선 프로젝션용 RTL8851BU/RTL88x2BU 동글을 순정 Wi-Fi처럼 연결"
-os=any
-models=any
+type=application,service
+package-version=2.7.3
+short-desc="DN8 등 Gen5W에서 Realtek USB 동글로 단풍 무선 AA·CarPlay용 순정 핫스팟"
+detailed-desc="내장 Wi-Fi가 없는 Gen5W 헤드유닛(쏘나타 DN8 HEV에서 확인)에서 Realtek USB Wi-Fi 동글 드라이버 9종(RTL8851BU·88x2BU·8852BU·8852AU·8852CU·8812AU·8814AU·8821CU·8821AU)을 올리고, 순정 Wi-Fi가 동글로 핫스팟을 띄우게 해 단풍의 무선 Android Auto·CarPlay를 씁니다. 시동에 맞춘 핫스팟 켜기·끄기, 부팅 직후 AA 자동 연결 보조, 상태 화면 포함."
+changelog="AA 깨우기를 폰 준비 신호 기반으로 개선, 주행 중 AA 끊김 원인 기록"
+favicon=res/icon.png
+os="DN823HEV.KOR.*"
+models="dn8*"
 depends=usb-handler@>=1.17.1,!usbwifi.hotspot,!usbwifi.native,!korea.projection,!jmk-wifi,!stock.hotspot,!USBdongle-Native-WiFidriver
 preinstall=wifi.sh
 preuninstall=remove.sh

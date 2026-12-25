@@ -128,7 +128,9 @@ full_report() {
         *) echo "[!!]  $hal_state_text" ;;
     esac
     if hal_loaded; then
-        if hal_is_ours; then echo "      bcmdhd: 대역 모듈(우리 것)"; else echo "      bcmdhd: 순정 드라이버(대역 아님)"; fi
+        if hal_is_ours; then echo "      bcmdhd: 대역 모듈(우리 것)"
+        elif wlan_present; then echo "      bcmdhd: 순정 드라이버(대역 아님)"
+        else echo "      bcmdhd: 순정 드라이버(대역 아님 — 동글이 없을 때 순정 HAL 이 올린 것, 동글을 다시 꽂으면 대역으로 바꿈)"; fi
     else
         echo "      bcmdhd: 없음"
     fi
@@ -281,8 +283,15 @@ if [ -n "$app_mode" ]; then
     fi
     case "$acc_off_value" in 0) acc_level=ok; acc_text="켜짐" ;; 1) acc_level=warn; acc_text="꺼짐(핫스팟 끔)" ;; *) acc_level=warn; acc_text="모름" ;; esac
     # AA 깨우기(핫스팟 데몬이 시동 한 번에 1회 순정 프로젝션에 AA 연결을 부탁) 결과
-    aa_wake_value=''
-    for apd_word in $apd_report; do case "$apd_word" in aa_wake=*) aa_wake_value=${apd_word#aa_wake=} ;; esac; done
+    aa_wake_value=''; aa_link_value=''; aa_drop_count=0
+    for apd_word in $apd_report; do
+        case "$apd_word" in
+            aa_wake=*)  aa_wake_value=${apd_word#aa_wake=} ;;
+            aa_link=*)  aa_link_value=${apd_word#aa_link=} ;;
+            aa_drops=*) aa_drop_count=${apd_word#aa_drops=} ;;
+        esac
+    done
+    case "$aa_drop_count" in ''|*[!0-9]*) aa_drop_count=0 ;; esac
     if [ -n "$aa_wake_value" ]; then
         saved_ifs=$IFS; IFS=_; set -- $aa_wake_value; IFS=' '; aa_wake_value="$*"; IFS=$saved_ifs
     fi
@@ -291,6 +300,16 @@ if [ -n "$app_mode" ]; then
         "연결 안 됨"|"호출 실패"|"서비스 없음"|오류) aa_level=warn ;;
         *) aa_level=info ;;
     esac
+    # 지금 AA 세션이 있으면 "연결 중", 이번 시동에 끊긴 횟수(시동·핫스팟이 켜진 채 끊김)
+    if [ "$aa_link_value" = 연결됨 ]; then
+        aa_level=ok
+        case "$aa_wake_value" in
+            "연결됨(순정)") aa_wake_value="연결 중 (순정이 연결)" ;;
+            연결됨*)        aa_wake_value="연결 중 (AA 깨우기로 연결)" ;;
+            *)              aa_wake_value="연결 중" ;;
+        esac
+    fi
+    if [ "$aa_drop_count" -gt 0 ]; then aa_wake_value="${aa_wake_value} · 이번 시동 끊김 ${aa_drop_count}회"; [ "$aa_level" = ok ] && aa_level=warn; fi
     if apd_running; then apd_level=ok; apd_text="실행 중"; else apd_level=bad; apd_text="멈춤 - 로그(ap) 확인"; fi
     package_version=''
     if [ -f "$app/NEMESIS.data" ]; then
@@ -320,7 +339,7 @@ if [ -n "$app_mode" ]; then
     echo "@report"
     full_report > "$report_tmp" 2>&1                            # 4.4 toolbox 에는 tee 가 없음
     cat "$report_tmp"
-    mv -f "$report_tmp" "$report_file" 2>/dev/null || rm -f "$report_tmp"
+    mv "$report_tmp" "$report_file" 2>/dev/null || rm -f "$report_tmp"   # 기기 toolbox mv 는 옵션이 없음(덮어쓰기는 기본)
     exit 0
 fi
 
@@ -339,7 +358,7 @@ for usb_root in /storage/usb0 /storage/usb1 /storage/usb2 /storage/usb3; do
         break
     fi
 done
-mv -f "$report_tmp" "$report_file" 2>/dev/null || rm -f "$report_tmp"
+mv "$report_tmp" "$report_file" 2>/dev/null || rm -f "$report_tmp"   # 기기 toolbox mv 는 옵션이 없음(덮어쓰기는 기본)
 sync
 
 # --- 토스트 요약 (짧게) ---

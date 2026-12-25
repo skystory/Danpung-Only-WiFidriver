@@ -59,7 +59,8 @@ Realtek USB 무선랜 동글(9개 칩 계열)의 **드라이버를 직접 로드
 | 게이트를 못 거는 차(모르는 라이브러리) | **대역 bcmdhd**: 동글 드라이버 뒤에 올려 `/proc/modules` 첫 줄에 유지 + `wlan.driver.status=ok` (HAL 이 첫 줄만 봄) |
 | 핫스팟 켜기 | **핫스팟 데몬(서비스 ap)**: 부팅 완료 → 무선 프로젝션 기능 확인 → 동글 wlan0·HAL 준비 확인 → 순정 STA 끄기(`wifi_on=0`) → WPA2-PSK·비밀번호 8~63자 확인(고칠 때만 저장) → `setWifiApEnabledForConnectivity(null,true)` → `wifi_ap_on=0` |
 | 핫스팟 감시 | 켜는 중 15초 멈춤 / 켜졌는데 hostapd 없음 10초 / 꺼짐 30초 / 프로젝션 모드(2) 아님 10초 / 일반 모드에 연결 기기 없음 20초 / 실패 → 껐다 켬. 무선 AA·CarPlay 연결(40515·7000) 중엔 손대지 않음, 20초 간격·10분에 6번까지 |
-| AA 깨우기 (2.7.0, 2.7.1 개선) | 콜드 부팅 때 폰은 폰 프로젝션 앱보다 먼저 블루투스로 무선 준비를 마치고, AA 앱(GPM)이 보낸 "준비" 신호를 아직 뜨지 않은 폰 프로젝션이 놓치고, 순정은 다시 보내지 않습니다. 폰 프로젝션이 그 신호를 받았다면 할 일 — 순정 `phoneprojection` 서비스의 `connectPP(AA, 폰 주소)` — 을 핫스팟 데몬이 대신 부릅니다(훅 없음). 시동(부팅·시동 켜짐·절전 복귀) 한 번에 1회. 부팅 완료 때 AA 기록(logcat)·순정 AA 설정·폰 기록을 미리 읽어 두고, 핫스팟 준비 완료 + 폰 프로젝션 시작(`PP Service is Running`) 0.5초 뒤에 요청합니다(놓친 신호가 보이면 0.5초, 폰 프로젝션이 뜬 뒤 블루투스로 붙은 폰은 순정에 10초, 그 밖 2초 유예). 대상 폰은 순정 기록에서 **자동 연결이 켜진 AA 폰**(블루투스로 붙은 것 우선, 없으면 마지막 연결 폰 — 블루투스 확인은 필수 아님). 요청 뒤 AA 앱이 12초 안에 반응하지 않거나 "준비되지 않은 기기"라고 하면 폰과의 블루투스 채널(SPP) 다시 요청 1회 → `connectPP` 1회 더. 이미 연결됨·통화 중·후진 화면·순정 AA 설정 꺼짐이면 하지 않음. 핫스팟 로그에 `[AA 기록]`(AA 연결 단계 logcat 줄, 폰 주소는 끝 두 자리)과 진단 줄이 남음. 끄려면 `/data/local/tmp/Danpung-Only-WiFidriver/aa-wake.off` 파일을 만듦 |
+| AA 깨우기 (2.7.0~, 2.7.3 신호 기반) | 콜드 부팅 때 폰이 블루투스로 붙으면 AA 앱(GPM)이 폰 프로젝션에 "준비" 신호를 보내는데, 폰 프로젝션이 아직 뜨지 않았으면 그 신호를 놓치고 순정은 다시 보내지 않습니다. 핫스팟 데몬이 logcat 으로 그 신호와 폰 프로젝션 시작(`PP Service is Running`)을 지켜보다가, 신호를 놓쳤으면 시작 0.5초 뒤 순정 `phoneprojection` 서비스에 `connectPP(AA, 폰 주소)` 를 요청합니다(훅 없음). 신호가 시작 뒤에 오면 순정이 스스로 연결하므로 4초 지켜본 뒤에만 요청합니다. 폰이 준비되기 전에는 요청하지 않고(소용없음) 최대 3분 기다립니다. 대상 폰은 순정 기록에서 **자동 연결이 켜진 AA 폰**. 이미 연결됨·통화 중·후진 화면·순정 AA 설정 꺼짐이면 하지 않음. 끄려면 `/data/local/tmp/Danpung-Only-WiFidriver/aa-wake.off` 파일을 만듦 |
+| AA 연결 감시 (2.7.3) | 시동이 켜져 있는 동안 AA 세션 시작·끊김을 핫스팟 로그에 적고(유지 시간, 이번 시동 끊김 횟수), 끊길 때의 커널 메시지(동글·USB·wlan0)와 hostapd·AA·블루투스의 끊김 원인 줄(`excessive missing acks`, `inactivity`, `AP-STA-DISCONNECTED`, 시간 초과 등)을 남김. 상태 화면 "AA 자동 연결" 줄에 끊김 횟수 표시 |
 | 핫스팟 설정 | 켜기 전에 저장된 핫스팟 설정을 프로젝션 모드(`apMode=2`, `vendorSpecific`)로 맞춰 둠(단풍이 부팅 직후 핫스팟을 한 번 껐다 켜지 않게) |
 | 네트워크 | eth0 의 `192.168.0.x` 삭제, 핫스팟이 켜져 있는 동안 `ip rule` 9780(192.168.0.0/24)·9781(wlan0 대역) → main |
 | 핫스팟 준비 | `wifi.info.macaddress`, 비어 있으면 `wifi.info.channel=149`, 공장값 비움, `all_sta.list`·`dnsmasq.leases` |
@@ -96,8 +97,10 @@ Realtek USB 무선랜 동글(9개 칩 계열)의 **드라이버를 직접 로드
 
 ## 설치
 
-- 설치 파일: `dist/Danpung-Only-WiFidriver.zip`
-- NEMESIS(단풍)에서 이 zip을 설치 → 동글을 꽂고 재부팅.
+- 배포 파일(릴리스·`dist/`) 두 가지 — 같은 패키지를 담고 있습니다.
+  - `Danpung-Only-WiFidriver-<버전>-nemesis.zip`: NEMESIS 패키지 그대로(`NEMESIS.data` 가 맨 위). NEMESIS 패키지 스토어 제출·NEMESIS Manager 설치용
+  - `Danpung-Only-WiFidriver-<버전>-usb.zip`: USB 설치용. 압축을 풀어 USB 최상위에 `NEMESIS.data` 와 `packages/` 가 오게 넣고 꽂음
+- 설치 → 동글을 꽂고 재부팅.
 
 ## 확인 방법
 

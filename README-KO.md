@@ -52,7 +52,8 @@ USBdongle-Native-WiFidriver/
 │   ├── src/            ApDaemon.java, wifihelper.c, bcmdhd_stub.c, gate/*.S, driver-patches/
 │   └── modules/{nostack,stack}/{8851bu,88x2bu,8852bu,8852au,8852cu,8812au,8814au,8821au,8821cu,bcmdhd}.ko
 ├── dist/
-│   └── Danpung-Only-WiFidriver.zip   ← 설치 파일
+│   ├── Danpung-Only-WiFidriver-<버전>-nemesis.zip   ← NEMESIS 패키지(스토어·Manager 설치용)
+│   └── Danpung-Only-WiFidriver-<버전>-usb.zip       ← USB 설치용(풀어서 USB 최상위에)
 └── backup/
     └── bcmdhd-shim-backup.zip   ← 이전 심 방식 전체(패키지·빌드·문서·구 dist zip)
 ```
@@ -79,7 +80,9 @@ USBdongle-Native-WiFidriver/
 > 2. **USB ADB를 끄세요.** 켜져 있으면 USB 포트가 host 모드가 아니라 동글이 안 보입니다.
 > 3. 안전모드 USB 준비(문제 시 동글 뽑고 재부팅으로 복구).
 
-1. 동글을 뽑은 상태에서 `dist/Danpung-Only-WiFidriver.zip` 을 NEMESIS로 설치(이전 USBdongle-Native-WiFidriver 패키지는 먼저 삭제).
+1. 동글을 뽑은 상태에서 설치(이전 USBdongle-Native-WiFidriver 패키지는 먼저 삭제):
+   `Danpung-Only-WiFidriver-<버전>-usb.zip` 을 풀어 USB 최상위에 `NEMESIS.data`·`packages/` 가 오게 넣고 꽂음
+   (또는 `-nemesis.zip` 을 NEMESIS Manager 로 설치).
 2. 동글을 꽂고 재부팅(드라이버 로드).
 3. NEMESIS/단풍 메뉴에서 **단풍전용와이파이드라이버 → 상태** 실행.
    - `[OK] USB Wi-Fi 동글 감지됨` / `[OK] 8851bu 드라이버 로드됨 (Live)` /
