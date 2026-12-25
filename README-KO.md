@@ -1,7 +1,7 @@
 # 단풍전용와이파이드라이버 (Danpung-Only-WiFidriver) — DN8 HEV + Realtek USB 동글(드라이버 9종)
 
 > 2.0.0 부터 패키지 이름 변경: 표시 이름 **단풍전용와이파이드라이버**, NEMESIS id **`Danpung-Only-WiFidriver`**(id 는 영문만 허용).
-> 이전 `USBdongle-Native-WiFidriver` 패키지를 먼저 삭제한 뒤 설치하세요.
+> 1.x 버전이 설치돼 있으면 먼저 삭제한 뒤 설치하세요.
 
 DN8 HEV(tcc897x) 등 Gen5W(tcc897x/tcc803x) 헤드유닛에서 **RTL8851BU USB 무선랜 동글**(USB `0bda:b831`)을 올리는
 NEMESIS 드라이버 프로젝트.
@@ -39,7 +39,8 @@ insmod 8851bu.ko ifname=wlan0 if2name=kpp%d rtw_country_code=KR
 ## 저장소 구조
 
 ```
-USBdongle-Native-WiFidriver/
+Danpung-Only-WiFidriver/
+├── release.bat, release.ps1   ← GitHub 배포(커밋·푸시·태그·릴리스 등록, 아래 "GitHub 배포")
 ├── driver-only/        ← ★ 메인 (직접 insmod + 순정 Wi-Fi 연동, 단풍 ap=stock, 연결확인)
 │   ├── NEMESIS.data    id=Danpung-Only-WiFidriver, name=단풍전용와이파이드라이버
 │   ├── wifi.sh         공통 환경·preflight(커널 맞춤)
@@ -49,8 +50,8 @@ USBdongle-Native-WiFidriver/
 │   ├── remove.sh
 │   ├── README.md       driver-only 상세
 │   ├── bin/            wifihelper, danpungwifi.dex, hal-gate + gate/*.bin
-│   ├── src/            ApDaemon.java, wifihelper.c, bcmdhd_stub.c, gate/*.S, driver-patches/
-│   └── modules/{nostack,stack}/{8851bu,88x2bu,8852bu,8852au,8852cu,8812au,8814au,8821au,8821cu,bcmdhd}.ko
+│   ├── src/            ApDaemon.java, wifihelper.c, xz/(모듈 압축 해제), bcmdhd_stub.c, gate/*.S, driver-patches/
+│   └── modules/{nostack,stack}/{8851bu,88x2bu,8852bu,8852au,8852cu,8812au,8814au,8821au,8821cu}.ko.xz + bcmdhd.ko
 ├── dist/
 │   ├── Danpung-Only-WiFidriver-<버전>-nemesis.zip   ← NEMESIS 패키지(스토어·Manager 설치용)
 │   └── Danpung-Only-WiFidriver-<버전>-usb.zip       ← USB 설치용(풀어서 USB 최상위에)
@@ -80,7 +81,7 @@ USBdongle-Native-WiFidriver/
 > 2. **USB ADB를 끄세요.** 켜져 있으면 USB 포트가 host 모드가 아니라 동글이 안 보입니다.
 > 3. 안전모드 USB 준비(문제 시 동글 뽑고 재부팅으로 복구).
 
-1. 동글을 뽑은 상태에서 설치(이전 USBdongle-Native-WiFidriver 패키지는 먼저 삭제):
+1. 동글을 뽑은 상태에서 설치(1.x 버전이 있으면 먼저 삭제):
    `Danpung-Only-WiFidriver-<버전>-usb.zip` 을 풀어 USB 최상위에 `NEMESIS.data`·`packages/` 가 오게 넣고 꽂음
    (또는 `-nemesis.zip` 을 NEMESIS Manager 로 설치).
 2. 동글을 꽂고 재부팅(드라이버 로드).
@@ -110,9 +111,27 @@ USBdongle-Native-WiFidriver/
 
 ---
 
+## GitHub 배포 (release.bat)
+
+저장소 최상위의 `release.bat` 을 더블클릭하면 차례로 합니다.
+1. 바뀐 파일 커밋(작성자 `Skystory <skystory@users.noreply.github.com>` 고정) → `main` 푸시
+2. `driver-only/NEMESIS.data` 의 `package-version` 으로 태그 `v<버전>` 을 만들어 푸시
+3. GitHub 릴리스를 만들고 `dist/` 의 배포 파일 2개를 첨부(같은 버전 릴리스가 있으면 설명을 고치고 파일을 새로 올림).
+   릴리스 설명은 `NEMESIS.data` 의 `changelog` 와 `CHANGES-KO.md` 의 그 버전 항목으로 채움
+
+- 먼저 `dist/` 에 그 버전의 `-usb.zip`·`-nemesis.zip` 이 있어야 합니다.
+- 릴리스 등록에는 GitHub CLI(`gh auth login` 된 상태) 또는 토큰이 필요합니다. 토큰은
+  https://github.com/settings/personal-access-tokens/new 에서 Repository access = 이 저장소만,
+  Permissions → Contents = Read and write 로 만들고, 실행 중 물을 때 붙여 넣습니다(스크립트는 저장하지 않음).
+  매번 붙여 넣기 싫으면 환경 변수 `GITHUB_TOKEN` 에 넣어 둡니다.
+- 옵션(명령 창에서 `release.bat -DryRun` 처럼): `-DryRun` 할 일만 보여 줌, `-Yes` 확인 질문 생략,
+  `-NoRelease` 릴리스 등록 생략, `-MoveTag` 같은 버전 태그가 다른 커밋에 있으면 지금 커밋으로 옮김.
+- 올릴 커밋에 다른 메일(회사 메일 등)이 섞여 있거나 100MB 넘는 파일이 있으면 올리기 전에 멈춥니다.
+  지난 git 작업이 남긴 `.git\index.lock` 은 실행 중인 git 이 없을 때 지우고 진행합니다.
+
 ## 출처·라이선스
 
 - RTL8851BU 드라이버: `fofajardo/rtl8851bu` (GPL-2.0) + 공개된 GPL-2.0 차량용 패치
   (커널 3.18 / gcc4.7 / 핫플러그 / USB표)
-- 심 방식 원본: 공개된 GPL-2.0 Gen5W 네이티브 USB Wi-Fi 패키지
+- 심 방식 원본: 공개된 GPL-2.0 Gen5W USB Wi-Fi 패키지
 - 본 프로젝트도 GPL-2.0 을 따릅니다.

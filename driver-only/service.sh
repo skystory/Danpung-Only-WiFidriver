@@ -79,13 +79,15 @@ try_load() {
     target_mod=$1
     load_attempts=$((load_attempts + 1))
     mod_meta "$target_mod"
-    [ -s "$mod_ko" ] || { say "driver missing: $mod_ko"; return 1; }
+    module_ready || { say "driver missing: $module_ready_msg"; return 1; }
+    [ "$module_unpacked" = 1 ] && say "$target_mod 모듈 압축 해제 → $mod_ko (이 버전에서 처음 한 번)"
     echo "$BID insmod-$target_mod" > "$tryfile" 2>/dev/null; sync      # 작업 중 재부팅되면 다음 부팅이 실패로 센다
     say "Loading $target_mod.ko ($module_variant, ifname=wlan%d if2name=rtwlan%d${mod_arg:+ $mod_arg})"
     "$insmod_bin" "$mod_ko" ifname=wlan%d if2name=rtwlan%d $mod_arg
     insmod_rc=$?
     if [ $insmod_rc -ne 0 ]; then
         rm -f "$tryfile"; sync
+        module_cache_drop                                             # 풀어 둔 파일이면 지워 다음 시도에 새로 푼다
         say "insmod 실패 rc=$insmod_rc ($load_attempts/$max_attempts, kernel=$kernel) — 아래 커널 메시지 확인"
         log_kernel
         return 1
@@ -240,6 +242,8 @@ if ! preflight; then say "preflight failed"; while :; do sleep 300; done; fi
 say "==== $pkg_name ($pkg_id) boot $BID ===="
 say "platform=$platform kernel=$kernel 드라이버=$module_variant($variant_source) app=$app state=$state_dir"
 say "modules:" $(ls "$modules" 2>/dev/null)
+module_cache_prune
+say "풀어 둔 모듈:" $(ls "$module_cache" 2>/dev/null)
 say "---- USB 포트 구성 ----"; usb_ports
 say "---- USB 연결 장치 ----"; usb_devices
 

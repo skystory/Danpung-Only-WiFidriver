@@ -1,3 +1,25 @@
+# 변경 내역 — 2.8.0 드라이버 모듈 압축(패키지 용량 약 40% 줄임)
+
+**용량**
+- 드라이버 9종 × 2빌드(nostack/stack) 18개를 xz(LZMA2, CRC32, 사전 8 MiB)로 압축: 모듈 68 MB → 15 MB, 배포 파일 24.8 MB → 약 15.5 MB.
+  두 빌드를 모두 넣은 한 패키지 그대로(DN8 외 tcc803x 차도 지원). 대역 `bcmdhd.ko`(5 KB)는 압축하지 않음.
+- 압축 효과를 따로 재 봄: 디버그 정보가 없어 strip 은 거의 효과 없음, ARM 필터(BCJ)는 오히려 커져서 쓰지 않음.
+
+**동작**
+- 동글이 꽂히면 그 칩의 드라이버 하나만 처음 한 번 풀어 `/data/local/tmp/Danpung-Only-WiFidriver/modcache/<버전>/<빌드>/` 에 두고, 다음 부팅부터는 그대로 씀.
+  임시 파일에 풀고 끝까지 풀렸을 때만(xz CRC 검증) 이름을 바꿔, 반쯤 풀린 파일을 올리는 일이 없음.
+- 패키지를 업데이트하면 옛 버전이 풀어 둔 파일은 서비스 시작 때 지우고 새로 풂. insmod 가 실패하면 풀어 둔 파일을 지워 다음 시도에 다시 풂. 패키지를 지우면 같이 지움.
+- 압축 파일이 상했으면 드라이버를 올리지 않고 서비스 로그에 "압축 해제 실패: …"를 남김.
+- 압축 해제는 도우미 `wifihelper unxz` 가 함(XZ Embedded, 퍼블릭 도메인 계열 라이선스 — `src/xz/`). 도우미는 8 KB 늘어남.
+- 업데이트 뒤 첫 부팅에만 드라이버를 푸는 시간이 조금 더 듦(가장 큰 8852cu 도 1~2초 안쪽 예상). 서비스 로그에 "모듈 압축 해제 → …(이 버전에서 처음 한 번)"으로 표시.
+- 서비스 로그·상태 리포트에 "풀어 둔 모듈" 줄 추가.
+
+**문서·도구**
+- GitHub 배포 스크립트 추가: 저장소 최상위 `release.bat`(→ `release.ps1`) 더블클릭으로 커밋·푸시·태그·릴리스 등록(배포 파일 2개 첨부). README-KO "GitHub 배포" 참고.
+- 옛 프로젝트 이름을 문서와 충돌 목록(`depends`)에서 뺌. 1.x 패키지가 설치돼 있으면 먼저 삭제한 뒤 설치(이제 설치 화면에서 막지 않음).
+
+---
+
 # 변경 내역 — 2.7.3 AA 깨우기 신호 기반·주행 중 끊김 기록
 
 **차 로그(콜드 부팅 3번)로 본 것**
@@ -244,7 +266,7 @@
 - 코드 안 이름도 모두 변경: 로그 태그·로그 폴더 `/data/nemesis/logs/Danpung-Only-WiFidriver`, 실행 폴더 `/data/local/tmp/Danpung-Only-WiFidriver`,
   표시 파일 `/dev/.danpungwifi-aoa.dirs`·`/dev/.danpungwifi-stop`, USB 리포트 `Danpung-Only-WiFidriver-status.txt`,
   대역 bcmdhd 식별 파라미터 `danpungwifi_stub`(다시 빌드), 설치 파일 `dist/Danpung-Only-WiFidriver.zip`.
-- id 가 바뀌어 새 패키지로 설치됨: 이전 `USBdongle-Native-WiFidriver` 와 함께 설치되지 않게 depends 에 막아 둠 → 이전 패키지를 먼저 삭제(그 삭제 스크립트가 가드·대역 모듈 등 자기 흔적을 정리).
+- id 가 바뀌어 새 패키지로 설치됨: 1.x 패키지와 함께 설치되지 않게 depends 에 막아 둠 → 이전 패키지를 먼저 삭제(그 삭제 스크립트가 가드·대역 모듈 등 자기 흔적을 정리).
   그래서 1.1.0·1.2.0 흔적 정리 코드는 뺐음.
 - 버전 2.0.0.
 
@@ -311,8 +333,8 @@
 
 - 증상: NEMESIS 로그 화면에 서비스 로그가 비어 있고, 상태 앱(Launch)은 작은 팝업만 잠깐 뜸.
 - 원인: service.sh 가 출력을 자체 파일로 돌려(`exec >>`) NEMESIS 가 받는 서비스 로그가 비었음. NEMESIS 는 앱 출력을 토스트로만 보여줌.
-- 수정: 서비스 출력은 NEMESIS 로그(`로그 화면 → USBdongle-Native-WiFidriver / wlan`)로. insmod 뒤 드라이버 관련 커널 메시지도 기록.
-  상태 앱은 토스트에 세 줄 요약, 전체 리포트는 USB 의 `USBdongle-WiFi-status.txt` 와 로그 화면 `status` 에 저장.
+- 수정: 서비스 출력은 NEMESIS 로그(`로그 화면 → 패키지 / wlan`)로. insmod 뒤 드라이버 관련 커널 메시지도 기록.
+  상태 앱은 토스트에 세 줄 요약, 전체 리포트는 USB 의 상태 리포트 파일과 로그 화면 `status` 에 저장.
 
 ---
 
@@ -335,7 +357,7 @@
 - **백업**: `backup/bcmdhd-shim-backup.zip` — 이전 bcmdhd 심 방식 전체 보관
   (이전 심 방식의 패키지·빌드 스크립트·문서·커널 덤프·구 dist zip 2종). 심 방식은 내장 Wi-Fi(bcmdhd.ko)가 있어야
   동작하므로 DN8에서는 로드 실패 → 메인에서 제외.
-- 패키지 식별자 통일: `id`=`name`=`USBdongle-Native-WiFidriver`, 로그 태그 통일.
+- 패키지 식별자 통일: `id`=`name`, 로그 태그 통일.
 - 설명·주석에서 동글 제품명 제거(USB ID `0bda:b831`만 유지).
 - `README-KO.md` 를 driver-only 기준으로 재작성.
 
@@ -343,7 +365,7 @@
 
 # 변경 내역 — 첫 버전 (bcmdhd 심 방식, 지금은 백업)
 
-공개된 GPL-2.0 Gen5W 네이티브 USB Wi-Fi 패키지를 RTL8851BU(AX900mini) 용으로 고친 버전. 지금은 `backup/bcmdhd-shim-backup.zip` 에만 보관.
+공개된 GPL-2.0 Gen5W USB Wi-Fi 패키지를 RTL8851BU(AX900mini) 용으로 고친 버전. 지금은 `backup/bcmdhd-shim-backup.zip` 에만 보관.
 - 드라이버를 88x2bu → 8851bu 로 바꿈(모듈 경로·드라이버 이름·insmod 인자). 패키지 id 를 새로 정해 원본 패키지와 함께 설치되지 않게 함.
 - 8851bu 인자 교정: `rtw_country_code=KR`, 8851bu 트리에 없는 `rtw_power_mgnt`·`rtw_enusbss` 제거.
 - 드라이버 판별을 HAL 헬퍼 심볼(`hkg_is_usb_wifi [8851bu]`)로만 함.

@@ -1,8 +1,8 @@
 # 단풍전용와이파이드라이버 (Danpung-Only-WiFidriver)
 
-> 2.0.0 부터 이름이 바뀌었습니다: 이전 `USBdongle-Native-WiFidriver` → 표시 이름 **단풍전용와이파이드라이버**, NEMESIS id **`Danpung-Only-WiFidriver`**
+> 표시 이름 **단풍전용와이파이드라이버**, NEMESIS id **`Danpung-Only-WiFidriver`**
 > (NEMESIS id 는 영문·숫자·`-._` 만 쓸 수 있어 한글 이름은 표시 이름으로 씁니다).
-> id 가 바뀌어 새 패키지로 설치됩니다. **이전 패키지를 먼저 삭제**해야 설치됩니다(함께 설치되지 않도록 막아 둠).
+> 2.0.0 에서 id 가 바뀌었습니다. 그 전 버전(1.x)이 설치돼 있으면 **먼저 삭제**한 뒤 설치하세요(함께 두면 드라이버를 서로 올리려 해 충돌).
 
 Realtek USB 무선랜 동글(9개 칩 계열)의 **드라이버를 직접 로드**하고, 동글을 **순정 Wi-Fi처럼** 쓰게 하는 NEMESIS 패키지입니다.
 꽂힌 동글의 USB id로 **9개 드라이버 중 맞는 것을 자동 선택**합니다. 내장 Wi-Fi 불필요.
@@ -118,7 +118,7 @@ NEMESIS/단풍 패키지 메뉴에서 **단풍전용와이파이드라이버 →
 
 ## 구성 파일
 
-- `NEMESIS.data` — 매니페스트 (id `Danpung-Only-WiFidriver`, 이름 단풍전용와이파이드라이버, 충돌: 같은 동글·핫스팟을 다루는 다른 패키지와 이 패키지의 이전 id USBdongle-Native-WiFidriver — `depends` 참고)
+- `NEMESIS.data` — 매니페스트 (id `Danpung-Only-WiFidriver`, 이름 단풍전용와이파이드라이버, 충돌: 같은 동글·핫스팟을 다루는 다른 패키지 — `depends` 참고)
 - `service.sh` — (서비스 wlan) 동글 판별 → 맞는 `.ko` 직접 insmod, 패닉 가드, CD 모드 꺼내기, AOA 가드, 대역 bcmdhd·핫스팟 준비
 - `apd.sh` + `bin/danpungwifi.dex` — (서비스 ap) 핫스팟 데몬, 소스 `src/ApDaemon.java`
 - `bin/hal-gate` + `bin/gate/*.bin` — 순정 HAL 게이트 LivePatch 도구, 조각 소스 `src/gate/cave.S`, `site.S`
@@ -126,8 +126,11 @@ NEMESIS/단풍 패키지 메뉴에서 **단풍전용와이파이드라이버 →
 - `app/DanpungWifiStatus.apk` — **상태 화면 앱** (NEMESIS '런처'로 뜸. 소스·빌드·서명 키: `src/app/`)
 - `status.sh` — 상태 판정·리포트 (`--app` 요약만, `--report` 요약+전체 리포트, `--log wlan|ap` 로그 끝, `--clear-logs` 3개 탭 로그 비우기, 인자 없으면 3개 탭을 USB 파일 하나로 저장+요약)
 - `remove.sh` — 서비스 정지 대기, 가드 해제, 순정 연동 해제(대역 모듈), 재부팅 시 언로드 안내
-- `modules/nostack/*.ko`, `modules/stack/*.ko` — 드라이버 9개 + 대역 bcmdhd (소스 `src/bcmdhd_stub.c`)
-- `bin/wifihelper` — 도우미(정적 ARM, 소스 `src/wifihelper.c`): 커널 심볼 확인, 패닉 기록 검사, CD 모드 꺼내기, HAL 문자열
+- `modules/nostack/*.ko.xz`, `modules/stack/*.ko.xz` — 드라이버 9개(xz 압축) + 대역 `bcmdhd.ko`(압축 안 함, 소스 `src/bcmdhd_stub.c`).
+  처음 쓸 때 꽂힌 동글의 드라이버 하나만 `/data/local/tmp/Danpung-Only-WiFidriver/modcache/<버전>/<빌드>/` 에 풀어 두고 이후엔 그대로 씀
+  (xz CRC 로 검증, 업데이트하면 옛 버전 캐시는 지우고 새로 풂, insmod 가 실패하면 캐시를 지워 다음 시도에 다시 풂, 패키지 삭제 때 같이 지움).
+  압축하지 않은 `.ko` 가 같은 폴더에 있으면 그것을 그대로 씀
+- `bin/wifihelper` — 도우미(정적 ARM, 소스 `src/wifihelper.c` + `src/xz/`): 모듈 압축 해제(`unxz`, XZ Embedded), 커널 심볼 확인, 패닉 기록 검사, CD 모드 꺼내기, HAL 문자열
 
 ### 로그와 상태 확인
 - **서비스 로그**: NEMESIS 매니저의 **로그 화면 → `단풍전용와이파이드라이버 / wlan`**.

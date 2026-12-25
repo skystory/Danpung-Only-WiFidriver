@@ -48,6 +48,14 @@ else
     variant_source=kallsyms
 fi
 modules=$app/modules/$module_variant
+# 드라이버 모듈은 패키지 용량을 줄이려고 xz 로 압축해 둔다(modules/<빌드>/<칩>.ko.xz, 대역 bcmdhd.ko 만 그대로).
+# 처음 쓸 때 한 번 풀어 아래 폴더에 두고 이후에는 그대로 쓴다. 패키지 버전마다 폴더가 달라 업데이트하면 새로 푼다
+package_version=unknown
+if [ -f "$app/NEMESIS.data" ]; then
+    while IFS='=' read -r meta_key meta_value; do [ "$meta_key" = package-version ] && package_version=$meta_value; done < "$app/NEMESIS.data"
+fi
+module_cache_root=$run_dir/modcache
+module_cache=$module_cache_root/$package_version/$module_variant
 ifname=wlan0
 usb_sys=/sys/bus/usb/devices
 insmod_bin=/system/bin/insmod; [ -x "$insmod_bin" ] || insmod_bin=insmod   # 순정 insmod 우선
@@ -96,7 +104,8 @@ ids_8821cu='0bda:2006 0bda:8731 0bda:8811 0bda:b820 0bda:b82b 0bda:c80c 0bda:c81
 #   절전 인자가 있는 드라이버(옛 v5 계열·8852au)는 절전도 끔(AP 안정). 인자 이름은 각 모듈에 실제로 있는 것만(없는 인자는 insmod 실패)
 mod_meta() {
     mod_name=$1
-    mod_ko=$modules/$1.ko
+    mod_ko=$modules/$1.ko                        # 압축하지 않은 모듈(있으면 그대로 씀). 압축본이면 module_ready 가 풀린 파일로 바꾼다
+    mod_xz=$modules/$1.ko.xz
     case "$1" in
         8851bu|8852bu|8852cu)
             mod_drvn=rtl$1; mod_arg='rtw_country_code=KR rtw_en_napi=0 rtw_en_gro=0 rtw_usbfs_block=1' ;;
@@ -107,6 +116,42 @@ mod_meta() {
         *)  mod_drvn=''; mod_arg='' ;;
     esac
     mod_proc=/proc/net/$mod_drvn/$ifname
+}
+
+# mod_meta 다음에 불러 mod_ko 를 insmod 할 수 있는 파일로 맞춘다. 압축본이면 캐시에 풀어 두고 그 경로로 바꾼다.
+#   성공 0, 실패 1(module_ready_msg 에 이유). 풀 때는 임시 파일에 쓰고 끝까지 풀렸을 때만 이름을 바꿔(xz 의 CRC 로 검증) 반쯤 풀린 파일을 쓰지 않는다
+module_ready() {
+    module_ready_msg=''
+    module_unpacked=0
+    [ -s "$mod_ko" ] && return 0
+    [ -s "$mod_xz" ] || { module_ready_msg="모듈 파일 없음: $mod_xz"; return 1; }
+    mod_ko=$module_cache/$mod_name.ko
+    [ -s "$mod_ko" ] && return 0
+    [ -x "$helper_bin" ] || { module_ready_msg="압축 해제 도우미 없음: $helper_bin"; return 1; }
+    for cache_dir in "$module_cache_root" "$module_cache_root/$package_version" "$module_cache"; do
+        [ -d "$cache_dir" ] || mkdir "$cache_dir" 2>/dev/null
+    done
+    module_partial=$mod_ko.part
+    rm -f "$module_partial"
+    module_ready_msg=$("$helper_bin" unxz "$mod_xz" "$module_partial" 2>&1) || {
+        rm -f "$module_partial"; module_ready_msg="압축 해제 실패: ${module_ready_msg:-unxz 오류}"; return 1; }
+    mv "$module_partial" "$mod_ko" 2>/dev/null || { rm -f "$module_partial"; module_ready_msg="풀린 모듈 저장 실패: $mod_ko"; return 1; }
+    sync
+    module_unpacked=1
+    return 0
+}
+
+# insmod 가 실패하면 풀어 둔 파일이 상했을 수 있으니 지워 다음 시도에 새로 풀게 한다(압축하지 않은 원본은 건드리지 않음)
+module_cache_drop() {
+    case "$mod_ko" in "$module_cache"/*) rm -f "$mod_ko"; sync ;; esac
+}
+
+# 지금 버전이 아닌 캐시 폴더(옛 버전이 풀어 둔 모듈)를 지운다 — 서비스 시작 때 한 번
+module_cache_prune() {
+    for cache_dir in "$module_cache_root"/*; do
+        [ -d "$cache_dir" ] || continue
+        [ "$cache_dir" = "$module_cache_root/$package_version" ] || rm -rf "$cache_dir"
+    done
 }
 
 # vid:pid → 필요한 모듈 (없으면 빈 값)
@@ -165,7 +210,11 @@ preflight() {
             echo "커널 맞춤 불일치: 플랫폼 $platform 인데 커널 스택 보호 여부는 $module_variant — 이 커널용 드라이버가 없습니다"; return 32 ;;
     esac
     for required_module in $all_modules; do
-        [ -s "$modules/$required_module.ko" ] || { echo "missing $modules/$required_module.ko"; return 33; }
+        [ -s "$modules/$required_module.ko" ] || [ -s "$modules/$required_module.ko.xz" ] || {
+            echo "missing $modules/$required_module.ko(.xz)"; return 33; }
+        if [ ! -s "$modules/$required_module.ko" ] && [ ! -x "$helper_bin" ]; then
+            echo "압축 해제 도우미가 없습니다: $helper_bin"; return 34
+        fi
     done
     return 0
 }
@@ -458,7 +507,7 @@ module_is_ours() {
 #   - 핫스팟이 꺼질 때 HAL 이 bcmdhd 를 내리면(rmmod) 감시 루프가 2초쯤 뒤 다시 올린다.
 #   - 핫스팟 준비: wifi.info.macaddress·channel 속성, all_sta.list·dnsmasq.leases 파일.
 #   - 우리 hostapd/dnsmasq 는 없다(독립 hostapd 가 있으면 단풍이 3번 경로로 판정). 동글 드라이버는 절대 rmmod 하지 않는다.
-#   - 이전 패키지(USB 동글 드라이버 1.x)는 depends 로 함께 설치되지 않으며, 그 패키지의 삭제 스크립트가 자기 흔적을 정리한다.
+#   - 이전 패키지(USB 동글 드라이버 1.x)는 먼저 삭제하고 설치한다. 그 패키지의 삭제 스크립트가 자기 흔적을 정리한다.
 # ---------------------------------------------------------------------------
 stub_ko=$modules/bcmdhd.ko
 hal_module=bcmdhd

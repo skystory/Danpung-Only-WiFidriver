@@ -67,6 +67,7 @@ full_report() {
     done
     echo "app=$app state=$state_dir log=$log_dir"
     echo "modules:" $(ls "$modules" 2>/dev/null)
+    echo "풀어 둔 모듈($package_version):" $(ls "$module_cache" 2>/dev/null)
     echo
 
     if usb_adb_on; then

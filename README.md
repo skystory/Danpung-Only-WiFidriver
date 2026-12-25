@@ -29,7 +29,7 @@ Realtek USB Wi-Fi 동글로 순정 핫스팟을 띄워, 단풍(Danpung)의 무�
 | `driver-only/` | 패키지 원본: `NEMESIS.data`, 서비스 스크립트, `bin/hal-gate` |
 | `driver-only/src/` | 핫스팟 데몬(`ApDaemon.java`), 상태 앱(`app/`), 도우미(`wifihelper.c`), HAL 게이트 조각(`gate/`), 대역 bcmdhd, 드라이버 패치(`driver-patches/`) |
 
-빌드 결과물(`.ko`·`.dex`·`.apk`)과 설치 zip 은 저장소에 넣지 않고 릴리스에 올립니다.
+빌드 결과물(`.ko`·`.ko.xz`·`.dex`·`.apk`)과 설치 zip 은 저장소에 넣지 않고 릴리스에 올립니다.
 
 ## 라이선스
 

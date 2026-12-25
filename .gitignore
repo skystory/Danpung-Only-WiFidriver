@@ -20,6 +20,7 @@ pkg_stage/
 *.a
 *.so
 *.ko
+*.ko.xz
 *.img
 *.dylib
 *.dll

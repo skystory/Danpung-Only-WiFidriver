@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <linux/usbdevice_fs.h>
 #include <linux/usb/ch9.h>
+#include "xz.h"
 
 #define MAX_FOUND   48
 #define MIN_LEN     4
@@ -297,6 +298,55 @@ static int eject_device(unsigned bus_number, unsigned device_number)
     return 0;
 }
 
+/* unxz <입력.xz> <출력>: xz(LZMA2, CRC32) 로 압축한 드라이버 모듈을 풀어 출력 파일에 쓴다.
+ * 패키지 용량을 줄이려고 모듈을 압축해 두고, 처음 올릴 때 한 번 풀어 둔다. 성공 0, 실패하면 출력 파일을 지운다 */
+static int unxz_file(const char *input_path, const char *output_path)
+{
+    static uint8_t input_buffer[65536], output_buffer[65536];
+    struct xz_buf stream_buffer;
+    struct xz_dec *decoder;
+    enum xz_ret result;
+    const char *failure = NULL;
+    FILE *input_file, *output_file;
+
+    input_file = fopen(input_path, "rb");
+    if (!input_file) { fprintf(stderr, "unxz: %s: %s\n", input_path, strerror(errno)); return 2; }
+    output_file = fopen(output_path, "wb");
+    if (!output_file) { fprintf(stderr, "unxz: %s: %s\n", output_path, strerror(errno)); fclose(input_file); return 2; }
+
+    xz_crc32_init();
+    decoder = xz_dec_init(XZ_DYNALLOC, 1u << 24);          /* 사전 최대 16 MiB(압축은 8 MiB) — 필요한 만큼만 잡음 */
+    if (!decoder) { failure = "memory"; goto finish; }
+
+    stream_buffer.in = input_buffer;   stream_buffer.in_pos = 0;  stream_buffer.in_size = 0;
+    stream_buffer.out = output_buffer; stream_buffer.out_pos = 0; stream_buffer.out_size = sizeof(output_buffer);
+    for (;;) {
+        if (stream_buffer.in_pos == stream_buffer.in_size) {
+            stream_buffer.in_size = fread(input_buffer, 1, sizeof(input_buffer), input_file);
+            stream_buffer.in_pos = 0;
+            if (ferror(input_file)) { failure = "read error"; break; }
+        }
+        result = xz_dec_run(decoder, &stream_buffer);
+        if (stream_buffer.out_pos == sizeof(output_buffer) || result != XZ_OK) {
+            if (fwrite(output_buffer, 1, stream_buffer.out_pos, output_file) != stream_buffer.out_pos) { failure = "write error"; break; }
+            stream_buffer.out_pos = 0;
+        }
+        if (result == XZ_OK) continue;
+        if (result != XZ_STREAM_END) {
+            failure = result == XZ_MEM_ERROR ? "memory" : result == XZ_FORMAT_ERROR ? "not xz" :
+                      result == XZ_OPTIONS_ERROR ? "unsupported options" : result == XZ_DATA_ERROR ? "corrupt data" :
+                      result == XZ_BUF_ERROR ? "truncated" : "unsupported check";
+        }
+        break;
+    }
+finish:
+    xz_dec_end(decoder);
+    fclose(input_file);
+    if (fclose(output_file) != 0 && !failure) failure = "write error";
+    if (failure) { fprintf(stderr, "unxz: %s: %s\n", input_path, failure); unlink(output_path); return 1; }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "halscan") == 0) return halscan(argv[2]);
@@ -304,6 +354,7 @@ int main(int argc, char **argv)
     if (argc >= 3 && strcmp(argv[1], "panicscan") == 0) return panicscan(argc - 2, argv + 2);
     if (argc == 4 && strcmp(argv[1], "tail") == 0) return tail_file(argv[2], atol(argv[3]));
     if (argc == 4 && strcmp(argv[1], "eject") == 0) return eject_device((unsigned)atoi(argv[2]), (unsigned)atoi(argv[3]));
-    puts("usage: wifihelper halscan <file> | ksym <symbol> | panicscan <file>... | eject <bus> <dev> | tail <file> <bytes>");
+    if (argc == 4 && strcmp(argv[1], "unxz") == 0) return unxz_file(argv[2], argv[3]);
+    puts("usage: wifihelper halscan <file> | ksym <symbol> | panicscan <file>... | eject <bus> <dev> | tail <file> <bytes> | unxz <in.xz> <out>");
     return 2;
 }

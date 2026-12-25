@@ -23,7 +23,7 @@ fi
 # 핫스팟 데몬이 넣은 경로 규칙 정리
 ip rule del pref 9780 2>/dev/null
 ip rule del pref 9781 2>/dev/null
-rm -rf "$run_dir/var"
+rm -rf "$run_dir/var" "$module_cache_root"        # 핫스팟 데몬 파일, 풀어 둔 드라이버 모듈
 rm -f "$run_dir"/variant.* 2>/dev/null
 rm -f "$tryfile" "$modfile" "$gbus_file" "$report_file" "$service_pidfile" "$apd_pidfile" "$run_dir/wifihelper" \
       "$panic_checked_file" "$state_dir"/off.* "$state_dir"/fail.* \

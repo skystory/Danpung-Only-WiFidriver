@@ -3,8 +3,8 @@
 <!-- versionName 은 패키지 package-version 과 맞춘다(상태 화면이 다르면 알림), versionCode 도 릴리스마다 올린다 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.skystory.danpungwifi"
-    android:versionCode="273"
-    android:versionName="2.7.3">
+    android:versionCode="280"
+    android:versionName="2.8.0">
 
     <uses-sdk android:minSdkVersion="19" android:targetSdkVersion="19" />
 
