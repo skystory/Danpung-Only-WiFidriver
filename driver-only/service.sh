@@ -66,6 +66,29 @@ panic_guard_check() {
 }
 driver_off() { [ -f "$state_dir/off.$1" ]; }
 
+# NEMESIS 패키지 설정(1.18.0~)에 보이는 것을 맞춘다. 같은 값이면 쓰지 않는다(setting_put 이 값 파일과 비교, 여기서는 지난 값과 먼저 비교)
+#   drivers-off(숨은 값): 쉬게 한 드라이버 목록 — 있을 때만 Manager 에 "쉬게 한 드라이버 다시 시도" 버튼이 보인다
+#   state-dongle(상태 줄): 이번 바퀴에 본 동글·드라이버 상태
+drivers_off_sent='-'
+dongle_text_sent=''
+settings_tick() {
+    [ -f "$settings_file" ] || return 0
+    drivers_off_list=''
+    for off_mod in $all_modules; do driver_off "$off_mod" && drivers_off_list="${drivers_off_list:+$drivers_off_list }$off_mod"; done
+    if [ "$drivers_off_list" != "$drivers_off_sent" ]; then setting_put drivers-off "$drivers_off_list"; drivers_off_sent=$drivers_off_list; fi
+    if [ -n "$last_dongle" ]; then
+        if module_live "$picked_mod" && wlan_present; then dongle_text="$picked_id · $picked_mod 드라이버로 동작 중"
+        elif driver_off "$picked_mod"; then dongle_text="$picked_id · $picked_mod 드라이버는 연속 실패로 쉬는 중"
+        elif module_live "$picked_mod"; then dongle_text="$picked_id · $picked_mod 드라이버는 올라갔으나 동글이 붙지 않음"
+        elif [ $load_attempts -ge $max_attempts ]; then dongle_text="$picked_id · $picked_mod 드라이버를 올리지 못함(이번 부팅)"
+        else dongle_text="$picked_id · $picked_mod 드라이버 준비 중"
+        fi
+    elif find_cdmode; then dongle_text="동글이 CD 모드로 잡힘 — Wi-Fi 모드로 바꾸는 중"
+    else dongle_text="동글이 꽂혀 있지 않음"
+    fi
+    if [ "$dongle_text" != "$dongle_text_sent" ]; then setting_put state-dongle "$dongle_text"; dongle_text_sent=$dongle_text; fi
+}
+
 wait_live() {
     wait_count=0
     while [ $wait_count -lt 15 ]; do module_live "$1" && return 0; sleep 1; wait_count=$((wait_count + 1)); done
@@ -156,9 +179,20 @@ hal_tick() {
         # 순정 HAL 이 /system/wifi/bcmdhd.ko(내장 칩용 진짜 드라이버)를 올려 둔다. 이 차에는 내장 칩이 없으므로
         # 이번 부팅에 대역 모듈을 이미 쓴 적이 있고 wlan0 이 동글 것이면, 그 순정 모듈을 내리고 대역 모듈로 바꾼다.
         # (내장 칩이 있는 차라면 순정 드라이버가 wlan0 을 만들어 wlan_is_ours 가 거짓 → 손대지 않음)
-        if [ $hal_stub_used -eq 1 ] && wlan_present && wlan_is_ours && [ $hal_swap_count -lt $hal_swap_max ]; then
+        # USB 메모리로 설치한 직후처럼 동글 없이 서비스가 시작해 순정 bcmdhd 가 먼저 올라가 있던 경우: 동글을 꽂아 wlan0 이
+        # 동글 것이 되고, 순정 드라이버가 만든 망(wlan1·p2p0)도 없으면 내장 칩이 없는 차로 보고 똑같이 바꾼다.
+        hal_swap_ok=0
+        if wlan_present && wlan_is_ours && [ $hal_swap_count -lt $hal_swap_max ]; then
+            if [ $hal_stub_used -eq 1 ]; then hal_swap_ok=1
+            elif [ ! -e /sys/class/net/wlan1 ] && [ ! -e /sys/class/net/p2p0 ]; then hal_swap_ok=1; fi
+        fi
+        if [ $hal_swap_ok -eq 1 ]; then
             hal_swap_count=$((hal_swap_count + 1))
-            say "순정 bcmdhd 가 올라가 있는데 wlan0 은 동글 것 — 동글이 빠진 사이 순정 HAL 이 올린 것으로 보고 대역 모듈로 바꿈 ($hal_swap_count/$hal_swap_max)"
+            if [ $hal_stub_used -eq 1 ]; then
+                say "순정 bcmdhd 가 올라가 있는데 wlan0 은 동글 것 — 동글이 빠진 사이 순정 HAL 이 올린 것으로 보고 대역 모듈로 바꿈 ($hal_swap_count/$hal_swap_max)"
+            else
+                say "순정 bcmdhd 가 먼저 올라가 있었는데 동글 wlan0 이 생김 — 내장 칩 망(wlan1·p2p0)이 없어 대역 모듈로 바꿈 ($hal_swap_count/$hal_swap_max)"
+            fi
             "$rmmod_bin" $hal_module 2>/dev/null
             if hal_loaded; then say "순정 bcmdhd 를 내리지 못함 — 그대로 둠"; return 0; fi
             hal_was_loaded=0; hal_dropped=0; hal_absent_since=''; hal_fail_count=0
@@ -166,8 +200,10 @@ hal_tick() {
         else
             if [ $hal_stub_used -eq 1 ]; then
                 say_once realbcmdhd "동글이 빠진 사이 순정 HAL 이 순정 bcmdhd 를 올림 — 동글을 다시 꽂으면 대역 모듈로 바꿈"
+            elif wlan_present && wlan_is_ours; then
+                say_once realbcmdhd-chip "순정 bcmdhd 가 망(wlan1·p2p0)을 만들어 둠 — 내장 칩 차로 보고 대역 모듈을 쓰지 않음"
             else
-                say_once realbcmdhd "순정 bcmdhd 드라이버가 올라가 있음(내장 칩 차?) — 대역 모듈을 쓰지 않음"
+                say_once realbcmdhd "순정 bcmdhd 드라이버가 올라가 있음 — 동글을 꽂아 wlan0 이 생기면 대역 모듈로 바꿈(내장 칩 차라면 그대로 둠)"
             fi
             return 0
         fi
@@ -362,6 +398,9 @@ while :; do
 
     # 순정 Wi-Fi HAL 이 볼 bcmdhd(대역) 유지
     hal_tick
+
+    # NEMESIS 패키지 설정(1.18.0~)의 상태 줄·숨은 값: 바뀔 때만 쓴다
+    settings_tick
 
     # 처음 2분, 또는 wlan0 이 없을 때(절전 복귀로 동글이 다시 잡히는 중 등)는 2초, 그 밖에는 5초 간격
     up_now=$(read -r up_val _ < /proc/uptime; echo "${up_val%%.*}")

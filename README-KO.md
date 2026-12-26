@@ -47,6 +47,7 @@ Danpung-Only-WiFidriver/
 │   ├── service.sh      서비스 wlan: 드라이버 insmod, 패닉 가드, CD 모드 꺼내기, AOA 가드, 대역 bcmdhd
 │   ├── apd.sh          서비스 ap: 핫스팟 데몬 실행(bin/danpungwifi.dex)
 │   ├── status.sh       연결 확인 앱
+│   ├── setting.sh      NEMESIS 패키지 설정 버튼·설치 뒤 처리(1.18.0~)
 │   ├── remove.sh
 │   ├── README.md       driver-only 상세
 │   ├── bin/            wifihelper, danpungwifi.dex, hal-gate + gate/*.bin
@@ -92,6 +93,13 @@ Danpung-Only-WiFidriver/
 자세한 내용은 `driver-only/README.md`.
 
 ---
+
+## 패키지 설정 (NEMESIS 1.18.0~)
+
+NEMESIS Manager 의 이 패키지 페이지에서 상태(동글·드라이버, 핫스팟, 안드로이드 오토)를 보고,
+"안드로이드 오토 자동 연결 보조", "핫스팟 자동 복구", "안드로이드 오토 끊김 원인 기록"을 켜고 끌 수 있습니다(기본 모두 켬).
+로그를 USB에 저장·삭제하는 버튼과, 연속 실패로 쉬게 한 드라이버가 있을 때 "다시 시도" 버튼도 있습니다.
+NEMESIS 1.18 미만에서는 설정 화면만 없고 기본값으로 똑같이 동작합니다. 자세한 내용: `driver-only/README.md` "패키지 설정".
 
 ## 위험 (반드시 인지)
 

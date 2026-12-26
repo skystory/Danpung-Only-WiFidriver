@@ -118,6 +118,32 @@ mod_meta() {
     mod_proc=/proc/net/$mod_drvn/$ifname
 }
 
+# ---------------------------------------------------------------------------
+# NEMESIS 패키지 설정(1.18.0~): Manager 의 패키지 페이지에 보이는 설정. 값은 NEMESIS 가 아래 파일에 "키=값" 줄로 쓰고 누구나 읽을 수 있다.
+# 1.18 미만이면 파일이 없어 기본값으로 동작한다(설정 화면이 없을 뿐 기능은 같음). 파일은 NEMESIS 만 쓴다(직접 쓰지 않음).
+settings_file=/data/nemesis/settings/$pkg_id
+
+# setting_get <키> <기본값> → setting_value. 주석(#) 줄은 건너뛰고 첫 = 에서 자른다(값을 셸로 실행하지 않음)
+setting_get() {
+    setting_value=$2
+    [ -f "$settings_file" ] || return 0
+    while IFS= read -r setting_line || [ -n "$setting_line" ]; do
+        case "$setting_line" in
+            "#"*) ;;
+            "$1="*) setting_value=${setting_line#*=}; return 0 ;;
+        esac
+    done < "$settings_file"
+}
+
+# setting_put <키> <값>: 상태 줄(info)·숨은 값(hidden)을 패키지에 알리지 않고(--quiet) 저장한다.
+#   같은 값이면 쓰지 않는다(쓸 때마다 저장소에 기록되므로). 값 파일이 없으면(1.18 미만) 아무것도 하지 않는다
+setting_put() {
+    [ -f "$settings_file" ] || return 0
+    setting_get "$1" ''
+    [ "$setting_value" = "$2" ] && return 0
+    nemesis setting set --quiet "$pkg_id" "$1" "$2" >/dev/null 2>&1
+}
+
 # mod_meta 다음에 불러 mod_ko 를 insmod 할 수 있는 파일로 맞춘다. 압축본이면 캐시에 풀어 두고 그 경로로 바꾼다.
 #   성공 0, 실패 1(module_ready_msg 에 이유). 풀 때는 임시 파일에 쓰고 끝까지 풀렸을 때만 이름을 바꿔(xz 의 CRC 로 검증) 반쯤 풀린 파일을 쓰지 않는다
 module_ready() {

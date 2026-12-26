@@ -67,6 +67,19 @@ full_report() {
     done
     echo "app=$app state=$state_dir log=$log_dir"
     echo "modules:" $(ls "$modules" 2>/dev/null)
+    if [ -f "$settings_file" ]; then
+        settings_text=''
+        for setting_pair in "aa-wake:1:자동 연결 보조" "auto-repair:1:핫스팟 자동 복구" "link-log:1:끊김 원인 기록" "keep-hotspot:0:시동 꺼도 핫스팟 유지"; do
+            setting_key=${setting_pair%%:*}; setting_rest=${setting_pair#*:}
+            setting_get "$setting_key" "${setting_rest%%:*}"
+            case "$setting_value" in 0) setting_state=끔 ;; *) setting_state=켬 ;; esac
+            settings_text="${settings_text:+$settings_text · }${setting_rest#*:} $setting_state"
+        done
+        setting_get drivers-off ''
+        echo "패키지 설정: $settings_text${setting_value:+ · 쉬게 한 드라이버: $setting_value}"
+    else
+        echo "패키지 설정: 없음(NEMESIS 1.18 미만) — 모두 기본값$([ -f "$run_dir/aa-wake.off" ] && echo ", 자동 연결 보조는 aa-wake.off 로 끔")"
+    fi
     echo "풀어 둔 모듈($package_version):" $(ls "$module_cache" 2>/dev/null)
     echo
 

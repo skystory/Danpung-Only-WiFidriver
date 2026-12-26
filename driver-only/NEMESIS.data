@@ -3,15 +3,16 @@ version=1.2
 id=Danpung-Only-WiFidriver
 name=단풍전용와이파이드라이버
 type=application,service
-package-version=2.8.0
+package-version=2.9.1
 short-desc="DN8 등 Gen5W에서 Realtek USB 동글로 단풍 무선 AA·CarPlay용 순정 핫스팟"
 detailed-desc="내장 Wi-Fi가 없는 Gen5W 헤드유닛(쏘나타 DN8 HEV에서 확인)에서 Realtek USB Wi-Fi 동글 드라이버 9종(RTL8851BU·88x2BU·8852BU·8852AU·8852CU·8812AU·8814AU·8821CU·8821AU)을 올리고, 순정 Wi-Fi가 동글로 핫스팟을 띄우게 해 단풍의 무선 Android Auto·CarPlay를 씁니다. 시동에 맞춘 핫스팟 켜기·끄기, 부팅 직후 AA 자동 연결 보조, 상태 화면 포함."
-changelog="드라이버 모듈을 xz 로 압축해 패키지 용량 약 40% 줄임(처음 한 번 풀어 둠)"
+changelog="시동을 끈 뒤 헤드유닛 대기 중에도 핫스팟이 켜져 있던 문제 수정, 끊김 원인 기록 보완"
 favicon=res/icon.png
 os="DN823HEV.KOR.*"
 models="dn8*"
 depends=usb-handler@>=1.17.1,!usbwifi.hotspot,!usbwifi.native,!korea.projection,!jmk-wifi,!stock.hotspot
 preinstall=wifi.sh
+postinstall=setting.sh
 preuninstall=remove.sh
 
 [service.0]
@@ -39,3 +40,97 @@ target=/system/lib/libhardware_legacy.so
 engine=exec
 tool=bin/hal-gate
 optional=1
+
+; ---------------------------------------------------------------------------
+; 패키지 설정(NEMESIS 1.18.0~): Manager 의 패키지 페이지에 보인다. 1.18 미만은 이 부분을 무시하고 기본값(켬)으로 동작.
+; 켜기/끄기 값은 데몬·서비스가 /data/nemesis/settings/Danpung-Only-WiFidriver 를 직접 읽는다(데몬은 2초마다).
+; 상태 줄(info)·숨은 값(hidden)은 서비스와 데몬이 바뀔 때만 nemesis setting set --quiet 로 쓴다.
+
+[setting.0]
+type=heading
+title=상태
+
+[setting.1]
+key=state-dongle
+type=info
+title=동글·드라이버
+summary=아직 확인하지 않았습니다.
+
+[setting.2]
+key=state-hotspot
+type=info
+title=핫스팟
+summary=아직 확인하지 않았습니다.
+
+[setting.3]
+key=state-aa
+type=info
+title=안드로이드 오토
+summary=아직 연결 기록이 없습니다.
+
+[setting.10]
+type=heading
+title=동작
+
+[setting.11]
+key=aa-wake
+type=checkbox
+title=안드로이드 오토 자동 연결 보조
+summary=부팅이나 시동 직후 안드로이드 오토가 스스로 붙지 않으면 이 패키지가 대신 연결을 요청합니다.
+default=1
+applies=connect
+
+[setting.12]
+key=auto-repair
+type=checkbox
+title=핫스팟 자동 복구
+summary=핫스팟이 멈추거나 프로젝션 모드가 풀리면 껐다 켜서 되살립니다. 끊김 원인을 가려 볼 때만 끄세요.
+default=1
+
+[setting.13]
+key=link-log
+type=checkbox
+title=안드로이드 오토 끊김 원인 기록
+summary=주행 중 안드로이드 오토가 끊기면 원인을 짐작할 수 있는 로그를 함께 남깁니다.
+default=1
+
+[setting.14]
+key=keep-hotspot
+type=checkbox
+title=시동을 꺼도 핫스팟 유지
+summary=시동을 끈 뒤에도 헤드유닛이 켜져 있는 동안은 핫스팟을 끄지 않습니다. 시동을 끈 채 무선 안드로이드 오토를 계속 쓰려면 켜세요.
+default=0
+
+[setting.20]
+type=heading
+title=로그·드라이버
+
+[setting.21]
+key=save-usb
+type=button
+title=로그를 USB에 저장
+summary=리포트와 로그 3가지를 꽂혀 있는 USB에 저장합니다.
+button=저장
+run=setting.sh
+
+[setting.22]
+key=clear-logs
+type=button
+title=로그 삭제
+summary=이 패키지의 로그 3가지를 모두 지웁니다.
+button=삭제
+confirm=이 패키지의 로그 3가지를 모두 지울까요?
+run=setting.sh
+
+[setting.23]
+key=drivers-off
+type=hidden
+
+[setting.24]
+key=retry-drivers
+type=button
+title=쉬게 한 드라이버 다시 시도
+summary=연속으로 실패해 쉬게 한 드라이버를 다음 확인 때 다시 올려 봅니다.
+button=다시 시도
+run=setting.sh
+show-if=drivers-off!=
