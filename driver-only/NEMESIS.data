@@ -3,10 +3,10 @@ version=1.2
 id=Danpung-Only-WiFidriver
 name=단풍전용와이파이드라이버
 type=application,service
-package-version=2.9.1
+package-version=2.9.4
 short-desc="DN8 등 Gen5W에서 Realtek USB 동글로 단풍 무선 AA·CarPlay용 순정 핫스팟"
 detailed-desc="내장 Wi-Fi가 없는 Gen5W 헤드유닛(쏘나타 DN8 HEV에서 확인)에서 Realtek USB Wi-Fi 동글 드라이버 9종(RTL8851BU·88x2BU·8852BU·8852AU·8852CU·8812AU·8814AU·8821CU·8821AU)을 올리고, 순정 Wi-Fi가 동글로 핫스팟을 띄우게 해 단풍의 무선 Android Auto·CarPlay를 씁니다. 시동에 맞춘 핫스팟 켜기·끄기, 부팅 직후 AA 자동 연결 보조, 상태 화면 포함."
-changelog="시동을 끈 뒤 헤드유닛 대기 중에도 핫스팟이 켜져 있던 문제 수정, 끊김 원인 기록 보완"
+changelog="AA 연결 보조·끊김 기록·시동 판정 버그 수정(2.9.1~2.9.3 재검토)"
 favicon=res/icon.png
 os="DN823HEV.KOR.*"
 models="dn8*"
@@ -100,6 +100,15 @@ type=checkbox
 title=시동을 꺼도 핫스팟 유지
 summary=시동을 끈 뒤에도 헤드유닛이 켜져 있는 동안은 핫스팟을 끄지 않습니다. 시동을 끈 채 무선 안드로이드 오토를 계속 쓰려면 켜세요.
 default=0
+
+[setting.15]
+key=fast-first
+type=checkbox
+title=빠른 첫 연결 시도(실험)
+summary=부팅이나 시동 직후 폰이 준비되면 순정 폰 프로젝션이 뜨기를 기다리지 않고 바로 연결을 요청합니다. 안 되면 지금처럼 다시 요청합니다. 연결이 꼬이면 끄세요.
+default=1
+applies=connect
+show-if=aa-wake!=0
 
 [setting.20]
 type=heading

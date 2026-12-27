@@ -58,9 +58,12 @@ public final class ApDaemon {
     static int restartWindowMax = 6; static long restartWindowMs = 600000;
     static int aaMaxConnects = 3;
     // AA 깨우기 시간값
-    static long aaServiceWaitMs = 60000, aaServiceSettleMs = 3000, aaRunningSettleMs = 500, aaPhoneWaitMs = 180000,
+    static long aaServiceWaitMs = 60000, aaServiceSettleMs = 3000, aaRunningSettleMs = 200, aaPhoneWaitMs = 180000,
                 aaGraceMissedMs = 500, aaGraceConnectedMs = 2000, aaGraceNewPhoneMs = 10000, aaWatchMs = 30000, aaStockGraceMs = 4000,
                 aaNoReactionMs = 12000, aaSppWaitMs = 24000, aaBusyWaitMs = 60000, aaApBackWaitMs = 30000, aaPollMs = 500;
+    // 빠른 첫 연결 시도: 폰 준비 신호 뒤 이만큼 있다가(AA 앱이 폰과 버전 확인을 마치게) 요청, 반응을 이만큼 지켜봄
+    static long aaEarlyDelayMs = 300, aaEarlyWatchMs = 3000;          // 빠른 시도: 폰에 Wi-Fi 연결 요청까지 가면 보통처럼 aaWatchMs 까지 지켜봄
+    static long aaMinLoopMs = 50;                                     // 신호 대기 반복의 최소 간격(줄이 몰릴 때 바인더 호출 폭주 방지)
     static String root = "";                          // 시험용 경로 접두사
 
     private Object wifiService;
@@ -81,9 +84,14 @@ public final class ApDaemon {
     private volatile boolean aaWakeCycleDone, aaWakeRunning, accStoppedShared;
     // 동글이 다시 잡혀 핫스팟이 돌아왔을 때 AA 깨우기를 한 번 더(시동 한 번에 aaRewakeMax 번까지)
     private long dongleReturnedAt = -1;                               // 이번 시동 중 동글이 빠졌다 다시 잡힌 때(-1: 없음)
+    private long wlanAppearedAt = -1;                                 // 동글 wlan0 이 (다시) 생긴 때
+    static long staleStartWaitMs = 3000;                              // 동글이 잡히기 전부터 켜는 중이던 핫스팟: 이만큼 기다려 보고 껐다 켬
     private boolean wlanWasPresent, wlanEverPresent;
+    private boolean stateBeforeDongle;                                // 지금 핫스팟 상태(켜는 중)가 동글이 잡히기 전에 시작됨 — 상태가 바뀌면 풀림
     private int aaRewakeCount;
     static int aaRewakeMax = 3;
+    static long aaRewakePendingMs = 60000;                            // 동글이 돌아왔는데 빠지기 전 연결이 아직 남아 있으면 이만큼 더 지켜봄
+    static long replayWindowMs = 5000, replayMarginMs = 3000;         // 기록기 시작 뒤 이 시간 안에 읽은, 시작보다 3초 넘게 앞선 줄 = 버퍼의 지난 줄
     private volatile boolean aaRewaking;                              // 지금 도는 AA 깨우기가 "다시 깨우기"인가
     private volatile long aaWakeBaselineSeq;                          // 다시 깨우기: 이 순서 번호 앞의 순정 "연결 시작" 줄은 지난 연결의 것
     private volatile String aaWakeResult = "대기";
@@ -174,7 +182,7 @@ public final class ApDaemon {
             if (infoEnabled && lastPowerValue != -2) log("전원값 " + powerName(lastPowerValue) + " → " + powerName(power));
             lastPowerValue = power;
         }
-        if (power != POWER_DELAY) delaySince = -1;
+        if (power == POWER_ON || power == POWER_PRE_OFF || power == POWER_OFF) delaySince = -1;   // 6 사이에 끼어든 2·읽기 실패는 6 이 이어진 것으로 봄
         int knownBefore = lastKnownPower;
         if (power == POWER_ON || power == POWER_DELAY || power == POWER_PRE_OFF || power == POWER_OFF) lastKnownPower = power;
         accKnown = true;
@@ -184,7 +192,7 @@ public final class ApDaemon {
             if (settingValue("keep-hotspot", "0").equals("1")) { accSource = "전원값 6(대기) — 핫스팟 유지 설정, 이전 판정 유지"; accKnown = false; return accOffDecision; }
             long time = now();
             // 6 이 시작된 순간에 한 번만 정한다: 바로 앞의 알려진 값이 0(켜짐)이면 잠깐 지나가는 값인지 기다려 보고,
-            // 부팅 직후 처음 읽은 값이 6 이거나 7·255 다음의 6 이면 바로 대기로 본다(0 과 6 사이의 2 같은 값은 건너뜀)
+            // 부팅 직후 처음 읽은 값이 6 이거나 7·255 다음의 6 이면 바로 대기로 본다(0 과 6 사이, 6 과 6 사이의 2·읽기 실패는 건너뜀)
             if (delaySince < 0) { delaySince = time; delayAfterOn = knownBefore == POWER_ON; }
             if (!delayAfterOn || time - delaySince >= delayConfirmMs) { accSource = "전원값 6(대기)"; return accOffDecision = true; }
             accSource = "전원값 6(대기 확인 중)"; accKnown = false; return accOffDecision;
@@ -273,6 +281,36 @@ public final class ApDaemon {
               try { String line = reader.readLine(); return line == null ? "" : line.trim(); } finally { reader.close(); } }
         catch (Exception unreadable) { return ""; }
     }
+    // 작은 /proc·/sys 파일 전체(없거나 못 읽으면 "")
+    static String readText(String path) {
+        try { BufferedReader reader = new BufferedReader(new FileReader(root + path), 4096);
+              try { StringBuilder text = new StringBuilder(); String line;
+                    while ((line = reader.readLine()) != null) text.append(line).append('\n');
+                    return text.toString(); } finally { reader.close(); } }
+        catch (Exception unreadable) { return ""; }
+    }
+    // "key" 바로 뒤의 정수(앞 공백·부호 허용). 없으면 fallback
+    static long numberAfter(String text, String key, long fallback) {
+        int at = text.indexOf(key);
+        if (at < 0) return fallback;
+        int index = at + key.length();
+        while (index < text.length() && text.charAt(index) == ' ') index++;
+        int start = index;
+        if (index < text.length() && text.charAt(index) == '-') index++;
+        while (index < text.length() && Character.isDigit(text.charAt(index))) index++;
+        try { return Long.parseLong(text.substring(start, index)); } catch (Exception notNumber) { return fallback; }
+    }
+    static String valueAfter(String text, String key) {
+        int at = text.indexOf(key);
+        if (at < 0) return "";
+        int end = text.indexOf('\n', at);
+        return text.substring(at + key.length(), end < 0 ? text.length() : end).trim();
+    }
+    // 커널 시각(부팅 뒤, 깊은 잠 제외 — dmesg 시각과 같은 기준). 못 읽으면 -1
+    static long kernelNowMs() {
+        try { return (Long) Class.forName("android.os.SystemClock").getMethod("uptimeMillis").invoke(null); }
+        catch (Throwable unavailable) { return -1; }
+    }
     static String getprop(String key) {
         try { Class<?> props = Class.forName("android.os.SystemProperties");
               return (String) props.getMethod("get", String.class, String.class).invoke(null, key, ""); }
@@ -317,7 +355,10 @@ public final class ApDaemon {
         return false;
     }
     // 무선 AA(40515)·CarPlay(7000) 연결이 살아 있는가
-    static boolean projectionActive() {
+    static boolean projectionActive() { return projectionConnection() != null; }
+    // 무선 AA TCP 연결(ESTABLISHED, 루프백 제외)의 로컬·원격 주소와 inode 를 한 줄로. 없으면 null — 다시 붙으면 값이 바뀐다
+    static String projectionConnection() {
+        StringBuilder found = null;
         for (String table : new String[] { "/proc/net/tcp", "/proc/net/tcp6" }) {
             try {
                 BufferedReader reader = new BufferedReader(new FileReader(root + table));
@@ -331,13 +372,18 @@ public final class ApDaemon {
                             int colon = fields[column].lastIndexOf(':');
                             if (colon < 0) continue;
                             int port = Integer.parseInt(fields[column].substring(colon + 1), 16);
-                            for (int projectionPort : PROJECTION_PORTS) if (port == projectionPort) return true;
+                            boolean projectionPort = false;
+                            for (int candidatePort : PROJECTION_PORTS) if (port == candidatePort) { projectionPort = true; break; }
+                            if (!projectionPort) continue;
+                            String identity = fields[1] + ">" + fields[2] + (fields.length > 9 ? "#" + fields[9] : "");
+                            if (found == null) found = new StringBuilder(identity); else found.append(' ').append(identity);
+                            break;
                         }
                     }
                 } finally { reader.close(); }
             } catch (Exception unreadable) { }
         }
-        return false;
+        return found == null ? null : found.toString();
     }
     // /proc/net/tcp(6) 의 "주소:포트" 16진 값이 루프백인가 (IPv4 는 바이트가 거꾸로 적힘: 127.0.0.1 → 0100007F)
     static boolean isLoopback(String addressAndPort) {
@@ -511,12 +557,12 @@ public final class ApDaemon {
                 long waitStart = now();
                 while (!halReady() && now() - waitStart < 15000) { if (accOff()) break; sleep(500); }
             }
-            if (accOff()) { log("껐다 켜는 중 시동 꺼짐 — 켜지 않음"); stateSince = now(); return; }
+            if (accOff()) { log("껐다 켜는 중 시동 꺼짐 — 켜지 않음"); stateSince = now(); stateBeforeDongle = false; return; }
             apEnable(true);
         }
         catch (Throwable failed) { log("껐다 켜기 실패: " + failed); }
         execLater("settings", "put", "global", "wifi_ap_on", "0");
-        stateSince = now();
+        stateSince = now(); stateBeforeDongle = false;            // 이제 켜는 중인 핫스팟은 데몬이 동글이 있을 때 켠 것
     }
     // 처음 켜기 전에 wlan0 을 한 번 올렸다 내린다(동글 펌웨어를 깨워 hostapd 시작을 빠르게)
     void linkToggle() {
@@ -542,7 +588,7 @@ public final class ApDaemon {
         putInfo("state-hotspot", "켜는 중 — " + reason);
         try { apEnable(true); } catch (Throwable failed) { log("켜기 실패: " + failed); }
         execLater("settings", "put", "global", "wifi_ap_on", "0");
-        stateSince = now();
+        stateSince = now(); stateBeforeDongle = false;            // 이제 켜는 중인 핫스팟은 데몬이 동글이 있을 때 켠 것
         return true;
     }
 
@@ -572,12 +618,17 @@ public final class ApDaemon {
         log("순정 HAL: " + (halGated ? "게이트 적용됨" : "게이트 없음(대역 bcmdhd 방식)"));
         boolean waitLogged = false;
         long gateCheckedAt = now();
+        boolean dongleWaited = !ourWlan();                             // 기다림을 시작할 때 동글이 없었나
+        long dongleSeenAt = -1;                                        // 기다리다 동글이 처음 잡힌 때
+        int stateWhenDongleSeen = -1;                                  // 그때의 핫스팟 상태
         while (!(ourWlan() && halReady())) {
             if (!waitLogged) { log("동글 wlan0 과 순정 HAL 준비를 기다림"); waitLogged = true; putInfo("state-hotspot", "동글과 순정 Wi-Fi 준비를 기다리는 중"); }
             if (stopRequested()) return;
             if (!halGated && now() - gateCheckedAt >= 10000) { halGated = isGated(); gateCheckedAt = now(); }   // md5 는 10초에 한 번만
             sleep(500);
+            if (dongleWaited && dongleSeenAt < 0 && ourWlan()) { dongleSeenAt = now(); stateWhenDongleSeen = apState(); }
         }
+        if (dongleWaited && dongleSeenAt < 0) { dongleSeenAt = now(); stateWhenDongleSeen = apState(); }
         if (startSettleMs > 0) sleep(startSettleMs);
         boolean accLogged = false;
         accStopped = accOff();
@@ -594,6 +645,9 @@ public final class ApDaemon {
         if (state != AP_ENABLED && state != AP_ENABLING) { linkToggle(); turnOn("부팅 후 시작(상태 " + state + ")", true); }
         else execLater("settings", "put", "global", "wifi_ap_on", "0");
         lastState = apState(); stateSince = now(); lastSleepGap = sleepGapMs();
+        wlanWasPresent = ourWlan(); wlanEverPresent = true;              // 기다림 단계를 지났으니 동글은 한 번은 잡혔다
+        if (dongleWaited) wlanAppearedAt = dongleSeenAt;                 // 데몬이 기다리는 동안 동글이 잡힘(처음부터 있던 동글은 "새로 잡힘"이 아님)
+        stateBeforeDongle = dongleWaited && state == AP_ENABLING && stateWhenDongleSeen == AP_ENABLING && lastState == AP_ENABLING;   // 순정이 동글보다 먼저 켜기 시작
         lastIfindex = readFirstLine("/sys/class/net/" + WLAN + "/ifindex");
 
         while (!stopRequested()) {
@@ -617,7 +671,7 @@ public final class ApDaemon {
             // 절전 복귀 감지: 깊은 잠 시간이 늘었거나, 단풍이 알려 주는 ACC 정지가 풀림
             long sleepGap = sleepGapMs();
             if (sleepGap >= 0) {
-                if (lastSleepGap >= 0 && sleepGap - lastSleepGap > 3000) { wakeAt = time; aaWakeCycleDone = false; aaRewakeCount = 0; log("절전에서 깨어남(잠든 시간 " + ((sleepGap - lastSleepGap) / 1000) + "초) — 핫스팟을 바로 확인"); }
+                if (lastSleepGap >= 0 && sleepGap - lastSleepGap > 3000) { wakeAt = time; aaWakeCycleDone = false; aaRewakeCount = 0; linkDumps = 0; linkDrops = 0; log("절전에서 깨어남(잠든 시간 " + ((sleepGap - lastSleepGap) / 1000) + "초) — 핫스팟을 바로 확인"); }
                 lastSleepGap = sleepGap;
             }
             refreshSettings();
@@ -629,7 +683,7 @@ public final class ApDaemon {
                     putInfo("state-hotspot", "시동 꺼짐 — 꺼 둠"); putInfo("state-aa", "시동 꺼짐");
                     AaLogWatcher logWatcher = aaWatcher; if (logWatcher != null) logWatcher.stopSoon(30000);
                 } else {
-                    wakeAt = time; aaWakeCycleDone = false; linkDrops = 0; aaRewakeCount = 0;
+                    wakeAt = time; aaWakeCycleDone = false; linkDrops = 0; aaRewakeCount = 0; linkDumps = 0;
                     log("시동 켜짐(" + accSource + ") — 핫스팟을 바로 켬");
                     putInfo("state-aa", "휴대폰 연결을 기다리는 중");
                     ensureLogWatcher().linkOnly = false;              // 다시 붙는 과정부터 기록
@@ -661,12 +715,15 @@ public final class ApDaemon {
             int mode = apMode();
             if (state != lastState) {
                 log("핫스팟 상태 " + lastState + " → " + state + (mode >= 0 ? " (모드 " + mode + ")" : ""));
-                lastState = state; stateSince = time; hostapdCheckedAt = -1;
+                lastState = state; stateSince = time; hostapdCheckedAt = -1; stateBeforeDongle = false;
                 lastNetworkAt = -1;                                     // 켜지거나 꺼지면 경로 규칙을 바로 맞춘다
             }
             long held = time - stateSince;
             boolean wlan = ourWlan();
-            if (wlan && !wlanWasPresent && wlanEverPresent) dongleReturnedAt = time;   // 동글이 빠졌다 다시 잡힘
+            if (wlan && !wlanWasPresent) {
+                wlanAppearedAt = time;
+                if (wlanEverPresent) dongleReturnedAt = time;           // 동글이 빠졌다 다시 잡힘
+            }
             wlanWasPresent = wlan; if (wlan) wlanEverPresent = true;
             if (lastNetworkAt < 0 || time - lastNetworkAt >= networkEveryMs) { network(state == AP_ENABLED); lastNetworkAt = time; }
             if (!wlan) return;                                          // 동글이 없으면 손대지 않는다
@@ -680,7 +737,11 @@ public final class ApDaemon {
             // 복구(멈춤·실패·모드 풀림·오래 꺼짐)는 "핫스팟 자동 복구" 설정이 켜져 있을 때만. 부팅·시동 켜짐·절전 복귀 때 켜기는 늘 한다
             String repairReason = null;
             boolean repairByTurnOn = false;
-            if (state == AP_ENABLING && held > enablingStuckMs) repairReason = "켜는 중에 멈춤";
+            boolean startedBeforeDongle = (state == AP_ENABLING || state == AP_FAILED) && wlanAppearedAt >= 0
+                    && (wlanAppearedAt > stateSince || stateBeforeDongle)
+                    && time - wlanAppearedAt >= staleStartWaitMs;     // 동글 wlan0 이 생기기 전에 시작된 켜기는 끝나지 않는다
+            if (startedBeforeDongle) repairReason = "동글이 잡히기 전부터 " + (state == AP_ENABLING ? "켜는 중" : "실패 상태") + "이던 핫스팟";
+            else if (state == AP_ENABLING && held > enablingStuckMs) repairReason = "켜는 중에 멈춤";
             else if (state == AP_ENABLED && held > noHostapdMs && !hostapdCached(time)) repairReason = "hostapd 없음";
             else if (state == AP_ENABLED && held > noProjectionModeMs && mode == 0) repairReason = "프로젝션 모드 아님(0)";
             else if (state == AP_ENABLED && held > idleNormalModeMs && mode == 1 && clientCount() == 0 && !projectionActive()) repairReason = "일반 모드(1), 연결 기기 없음";
@@ -740,7 +801,8 @@ public final class ApDaemon {
     static final String SETTINGS_FILE = "/data/nemesis/settings/" + PACKAGE_ID;
     static final String[][] BEHAVIOR_SETTINGS = {                     // 켜기/끄기 설정: 키, 로그에 쓰는 이름, 기본값
         { "aa-wake", "안드로이드 오토 자동 연결 보조", "1" }, { "auto-repair", "핫스팟 자동 복구", "1" },
-        { "link-log", "안드로이드 오토 끊김 원인 기록", "1" }, { "keep-hotspot", "시동을 꺼도 핫스팟 유지", "0" } };
+        { "link-log", "안드로이드 오토 끊김 원인 기록", "1" }, { "keep-hotspot", "시동을 꺼도 핫스팟 유지", "0" },
+        { "fast-first", "빠른 첫 연결 시도(실험)", "1" } };
     static long settingsEveryMs = 2000;
     static final Object settingsLock = new Object();
     static Map<String, String> settingValues = new HashMap<String, String>();
@@ -954,7 +1016,7 @@ public final class ApDaemon {
         "Connection status STATUS_", "Sent start request", "onConnectedCallback", "ByeBye", "isconnect",
         "timed out", "timeout", "Timeout", "reset by peer", "broken pipe", "keepalive", "keep-alive",
         "Bluetooth Connection is successed", "Bluetooth Connection is failed", "onBTCMSppStatusChanged",
-        "requestWLDeviceReadyStatusUpdate", "is not Ready Device", "PP Service is Running" };
+        "requestWLDeviceReadyStatusUpdate", "is not Ready Device", "PP Service is Running", "USB connected!", "DELAYMODE" };
     // 주행 중 기록에서 늘 적는 끊김 원인·다시 붙는 줄(보통 줄 한도와 따로 센다)
     static final String[] LINK_LOG_PRIORITY = {
         "ping timed out", "Session Disconnected", "USB connected!", "onDisconnected retry", "rfcommDisconnect",
@@ -988,6 +1050,18 @@ public final class ApDaemon {
         volatile long seq, btConnectedSeq, readySentSeq, ppRunningSeq, startRequestSeq, notReadySeq, stockConnectSeq, successSeq;
         volatile long ppRunningAt = -1, readySentAt = -1;  // 그 줄을 읽은 때
         volatile long sessionDropAt = -1;                   // 순정이 무선 AA 세션이 끊겼다고 적은 때(10초 안에 이어진 줄은 한 번으로)
+        private long sessionLineAt = -1;                    // 마지막 끊김 줄을 읽은 때(묶음은 마지막 줄 기준으로 이어 감)
+        volatile long eventSeq;                             // AA 깨우기에 쓰는 사건(준비·시작·연결 결과·블루투스)이 생길 때만 오르는 번호
+        final Object eventLock = new Object();
+        final long startedWall = System.currentTimeMillis(), startedMono = now();   // 기록기 시작(벽시계·데몬 시계)
+        // 사건 번호가 seenSeq 에서 바뀌었거나 timeoutMs 가 지나면 돌아온다(AA 깨우기가 신호에 바로 반응하게)
+        void awaitChange(long seenSeq, long timeoutMs) {
+            if (timeoutMs <= 0) return;
+            synchronized (eventLock) {
+                if (eventSeq != seenSeq) return;
+                try { eventLock.wait(timeoutMs); } catch (InterruptedException ignored) { }
+            }
+        }
         volatile long stopAt;
         volatile boolean running = true;
         volatile boolean linkOnly;                          // true: 연결 단계가 끝나 끊김 원인 줄만 기록
@@ -999,7 +1073,9 @@ public final class ApDaemon {
             int phaseWritten = 0, budgetWritten = 0, priorityWritten = 0, repeats = 0;
             long budgetStart = now();
             String lastBody = "", lastMessage = "";
-            boolean budgetNoticed = false, priorityNoticed = false;
+            boolean budgetNoticed = false, priorityNoticed = false, phaseNoticed = false;
+            boolean replayEnded = false;                    // 시작 때 버퍼에서 다시 읽는 지난 줄이 끝났나
+            boolean wasLinkOnly = linkOnly;
             boolean lastWritten = false;                    // 바로 앞의 다른 줄을 실제로 적었는가(안 적은 줄의 반복은 세지 않음)
             try {
                 List<String> command = new ArrayList<String>();
@@ -1017,16 +1093,26 @@ public final class ApDaemon {
                 BufferedReader lines = new BufferedReader(new InputStreamReader(process.getInputStream()), 4096);
                 String line;
                 while ((line = lines.readLine()) != null && now() < stopAt) {
+                    boolean onlyLink = linkOnly;                // 이 줄을 처리하는 동안 같은 값으로
+                    if (wasLinkOnly && !onlyLink) { phaseWritten = 0; phaseNoticed = false; }   // 다시 붙는 과정 기록을 새로 시작
+                    wasLinkOnly = onlyLink;
                     boolean phaseKey = false, linkKey = false;
                     for (String candidate : AA_LOG_KEYS) if (line.indexOf(candidate) >= 0) { phaseKey = true; break; }
                     for (String candidate : LINK_LOG_KEYS) if (line.indexOf(candidate) >= 0) { linkKey = true; break; }
                     if (!phaseKey && !linkKey) continue;
                     seq++;
-                    noteEvent(line);
+                    boolean replay = false;                     // 앞 기록기가 이미 봤거나, 기록기가 없던 동안 찍힌 버퍼의 지난 줄
+                    if (!replayEnded) {
+                        long written = logLineWallTime(line);
+                        if (now() - startedMono >= replayWindowMs || (written >= 0 && written >= startedWall - replayMarginMs)) replayEnded = true;
+                        else replay = written >= 0;
+                    }
+                    if (noteEvent(line, replay)) synchronized (eventLock) { eventSeq++; eventLock.notifyAll(); }
                     boolean causeLine = linkKey && containsAny(line, LINK_LOG_PRIORITY);   // 끊김 원인·다시 붙는 줄은 연결 단계에도 적는다
-                    if (linkOnly ? !linkKey : !(phaseKey || causeLine)) continue;
-                    boolean priority = linkOnly && causeLine;
-                    if (linkOnly && !priority && containsAny(line, LINK_LOG_NOISE)) continue;
+                    if (onlyLink && replay) continue;           // 끊김 원인 단계에서 다시 켠 기록기: 지난 줄은 다시 적지 않음
+                    if (onlyLink ? !linkKey : !(phaseKey || causeLine)) continue;
+                    boolean priority = onlyLink && causeLine;
+                    if (onlyLink && !priority && containsAny(line, LINK_LOG_NOISE)) continue;
                     String message = cleanLogLine(line);
                     if (message.equals(lastMessage)) continue;                             // 같은 시각에 두 번 찍힌 줄
                     int space = message.indexOf(' ');
@@ -1038,8 +1124,11 @@ public final class ApDaemon {
                     if (repeats > 0) { log("[AA 기록] (앞 줄 " + repeats + "번 더)"); repeats = 0; }
                     lastBody = body;
                     lastWritten = false;
-                    if (!linkOnly) {
-                        if (phaseWritten >= aaLogMaxLines) continue;
+                    if (!onlyLink) {
+                        if (phaseWritten >= aaLogMaxLines) {
+                            if (!phaseNoticed) { log("[AA 기록] (연결 과정 줄이 " + aaLogMaxLines + "줄이 되어 더 적지 않음)"); phaseNoticed = true; }
+                            continue;
+                        }
                         phaseWritten++;
                     } else {
                         if (now() - budgetStart >= linkBudgetWindowMs) {
@@ -1071,7 +1160,8 @@ public final class ApDaemon {
                 if (process != null) process.destroy();
             }
         }
-        private void noteEvent(String line) {
+        // AA 깨우기·끊김 확인에 쓰는 사건이면 true. replay: 기록기를 다시 켤 때 버퍼에서 다시 읽은 지난 줄
+        private boolean noteEvent(String line, boolean replay) {
             if (line.indexOf("Bluetooth Connection is successed to") >= 0) {
                 java.util.regex.Matcher prefix = BT_PREFIX.matcher(line.substring(line.indexOf("successed to")));
                 btConnectedPrefix = prefix.find() ? prefix.group(1).toUpperCase() : "?";
@@ -1079,9 +1169,9 @@ public final class ApDaemon {
             } else if (line.indexOf("Bluetooth is disconnected") >= 0 && line.indexOf("AUDIO_ONLY") < 0) {
                 btConnectedPrefix = "";                     // 음악(A2DP)만 끊긴 것은 폰이 떠난 게 아님(AA 가 소리를 가져감)
             } else if (line.indexOf("send requestWLDeviceReadyStatusUpdate") >= 0 && (line.trim().endsWith(" 1") || line.trim().endsWith("(1)"))) {
-                readySentSeq = seq; readySentAt = now();     // AA 앱(GPM)이 폰 프로젝션에 "준비 1" 보냄
+                readySentAt = now(); readySentSeq = seq;     // AA 앱(GPM)이 폰 프로젝션에 "준비 1" 보냄(시각을 먼저: 번호를 본 쪽이 새 시각을 읽게)
             } else if (line.indexOf("PP Service is Running") >= 0) {
-                ppRunningSeq = seq; ppRunningAt = now();
+                ppRunningAt = now(); ppRunningSeq = seq;
             } else if (line.indexOf("Sent start request") >= 0) {
                 startRequestSeq = seq;                      // 폰에 Wi-Fi 연결 요청을 보냄
             } else if (line.indexOf("is not Ready Device") >= 0) {
@@ -1091,10 +1181,28 @@ public final class ApDaemon {
             } else if (line.indexOf("Connection status STATUS_SUCCESS") >= 0) {
                 successSeq = seq;
             } else if (line.indexOf("AA ping timed out") >= 0 || line.indexOf("Current Activated Session Disconnected") >= 0) {
+                if (replay) return false;                   // 이미 처리했거나 기록기가 없던 동안의 끊김 — 지금 끊긴 게 아님
                 long time = now();                          // 짧은 끊김 확인용(3초 안에 다시 붙으면 연결 감시에는 안 보일 수 있음)
-                if (sessionDropAt < 0 || time - sessionDropAt > sessionDropMergeMs) sessionDropAt = time;
-            }
+                if (sessionLineAt < 0 || time - sessionLineAt > sessionDropMergeMs) sessionDropAt = time;   // 10초 안에 이어지는 줄은 한 묶음
+                sessionLineAt = time;
+            } else return false;
+            return true;
         }
+    }
+    // logcat "-v time" 줄 앞의 "12-24 15:21:16.526" → 벽시계 ms(형식이 다르면 -1)
+    static long logLineWallTime(String line) {
+        if (line.length() < 18 || line.charAt(2) != '-' || line.charAt(5) != ' ' || line.charAt(8) != ':' || line.charAt(11) != ':' || line.charAt(14) != '.') return -1;
+        try {
+            int month = Integer.parseInt(line.substring(0, 2)), day = Integer.parseInt(line.substring(3, 5));
+            int hour = Integer.parseInt(line.substring(6, 8)), minute = Integer.parseInt(line.substring(9, 11));
+            int second = Integer.parseInt(line.substring(12, 14)), milli = Integer.parseInt(line.substring(15, 18));
+            java.util.Calendar calendar = java.util.Calendar.getInstance();
+            long wallNow = calendar.getTimeInMillis();
+            calendar.set(calendar.get(java.util.Calendar.YEAR), month - 1, day, hour, minute, second);
+            calendar.set(java.util.Calendar.MILLISECOND, milli);
+            if (calendar.getTimeInMillis() > wallNow + 86400000L) calendar.add(java.util.Calendar.YEAR, -1);   // 해가 바뀐 경우
+            return calendar.getTimeInMillis();
+        } catch (NumberFormatException unreadable) { return -1; }
     }
     // "12-24 15:21:16.526 I/PhoneProjection( 1234): 글" → "15:21:16.526 PhoneProjection: 글"
     // 폰 주소는 끝 두 자리만, 블루투스 기기 이름은 "폰", 220자까지
@@ -1186,6 +1294,8 @@ public final class ApDaemon {
     }
 
     // 계속해도 되는가(시동·삭제·핫스팟). 핫스팟이 잠깐 꺼졌으면 다시 켜질 때까지(최대 30초) 기다린다. 안 되면 이유
+    // 바로 그만둘 일(삭제·시동 꺼짐)만 — 바인더를 부르지 않아 대기 루프 안에서 써도 가볍다
+    private boolean aaStopNow(boolean manual) { return stopRequested() || (!manual && accStoppedShared); }
     private String aaWakeBlocker(boolean manual) {
         if (stopRequested()) return "패키지 삭제 진행";
         if (!manual && accStoppedShared) return "시동 꺼짐";
@@ -1223,11 +1333,30 @@ public final class ApDaemon {
         return aaSessionActive(projection);
     }
     private boolean aaConnectPP(SystemInterface projection, String phone, int attempt) {
+        return aaConnectPP(projection, phone, attempt + "회째");
+    }
+    private boolean aaConnectPP(SystemInterface projection, String phone, String label) {
         try {
             projection.call("connectPP", new Class<?>[] { int.class, String.class, String.class, int.class }, PP_TYPE_AA, phone, null, 1);
-            log("AA 깨우기: 순정 프로젝션에 AA 연결 요청(connectPP " + attempt + "회째, 폰 " + maskBtAddress(phone) + ")");
+            log("AA 깨우기: 순정 프로젝션에 AA 연결 요청(connectPP " + label + ", 폰 " + maskBtAddress(phone) + ")");
             return true;
         } catch (Throwable failed) { log("AA 깨우기: connectPP 호출 실패 — " + rootCause(failed)); return false; }
+    }
+    // 빠른 첫 연결 시도 뒤: 세션이 생기면 성공. "준비되지 않은 기기"·반응 없음이면 실패(PP 시작을 기다려 보통 방식으로 다시)
+    private boolean aaWatchEarly(SystemInterface projection, AaLogWatcher watcher, long seqBefore) {
+        long watchStart = now(), limit = aaEarlyWatchMs;
+        while (now() - watchStart < limit) {
+            if (aaSessionActive(projection)) return true;
+            if (stopRequested() || accStoppedShared) return false;
+            if (watcher.notReadySeq > seqBefore) { log("AA 깨우기: 빠른 시도에 AA 앱이 '준비되지 않은 기기'로 답함 — 폰 프로젝션 시작을 기다려 다시"); return false; }
+            if (watcher.startRequestSeq > seqBefore && limit < aaWatchMs) limit = aaWatchMs;   // 폰에 Wi-Fi 연결 요청을 보냄 → 연결 중이니 보통 요청처럼 결과를 기다림
+            long seen = watcher.eventSeq;
+            watcher.awaitChange(seen, Math.min(aaPollMs, 200));
+            sleep(Math.min(aaMinLoopMs, 200));                        // 줄이 몰려도 바인더 확인이 폭주하지 않게
+        }
+        if (aaSessionActive(projection)) return true;
+        log("AA 깨우기: 빠른 시도가 " + (limit / 1000) + "초 안에 이어지지 않음 — 폰 프로젝션 시작을 기다려 다시");
+        return false;
     }
     static String rootCause(Throwable failed) {
         while (failed.getCause() != null && failed.getCause() != failed) failed = failed.getCause();
@@ -1249,7 +1378,7 @@ public final class ApDaemon {
         prefetch.setDaemon(true); aaPrefetchThread = prefetch; prefetch.start();
     }
     // AA 기록이 돌고 있지 않으면 새로 켠다(시동 주기마다). 새로 켠 기록도 버퍼의 지난 줄부터 읽는다
-    AaLogWatcher ensureLogWatcher() {
+    synchronized AaLogWatcher ensureLogWatcher() {
         AaLogWatcher watcher = aaWatcher;
         if (watcher == null || !watcher.running) { watcher = new AaLogWatcher(); aaWatcher = watcher; watcher.start(); }
         return watcher;
@@ -1273,9 +1402,12 @@ public final class ApDaemon {
     // 동글이 다시 잡혀 핫스팟이 돌아왔을 때 감시 루프가 부른다. AA 가 안 붙어 있으면 AA 깨우기를 한 번 더(시동 한 번에 aaRewakeMax 번까지)
     void startAaRewake() {
         if (aaWakeRunning) return;                                    // 첫 회가 아직 도는 중이면 그쪽에 맡기고, 끝난 뒤 다시 본다
+        if (!aaWakeCycleDone) { dongleReturnedAt = -1; startAaWake("핫스팟 준비 완료"); return; }
+        if (linkActive || projectionActive()) {                       // 붙어 있음 — 동글이 빠지기 전 연결이 아직 정리되지 않았을 수도 있어 잠시 더 본다
+            if (linkStartedAt > dongleReturnedAt || now() - dongleReturnedAt >= aaRewakePendingMs) dongleReturnedAt = -1;
+            return;
+        }
         dongleReturnedAt = -1;
-        if (!aaWakeCycleDone) { startAaWake("핫스팟 준비 완료"); return; }
-        if (linkActive || projectionActive()) return;                 // 이미 다시 붙음
         if (aaWakeOff()) return;                                      // 꺼 둔 것은 첫 회 때 이미 기록함
         if (aaRewakeCount >= aaRewakeMax) {
             log("AA 깨우기: 동글이 다시 잡혔지만 이번 시동에 이미 " + aaRewakeMax + "번 다시 함 — 순정에 맡김"); return;
@@ -1335,11 +1467,15 @@ public final class ApDaemon {
         else log("AA 깨우기: 폰이 블루투스로 붙어 AA 준비 신호가 오기를 기다림(최대 " + (aaPhoneWaitMs / 1000) + "초) — 신호를 놓치면 바로 연결 요청");
         SystemInterface mode = SystemInterface.get(MODE_SERVICE, MODE_INTERFACE);
         long eventWaitStart = now(), handledReadySeq = 0;
+        long earlyTriedSeq = 0, earlyIgnoreSeq = 0;                   // 빠른 첫 연결 시도를 한 준비 신호, 그 시도가 일으킨 줄의 끝
+        boolean earlyRequested = false;                               // 빠른 첫 연결 요청을 실제로 보냈는가
         int attempts = 0;
         boolean sppAsked = false, stockLogged = false;
         while (true) {
+            long loopSeq = watcher.eventSeq, wakeDeadline = -1;
             if (aaSessionActive(projection)) {
                 if (attempts > 0) aaWakeFinish("연결됨", "AA 연결됨(연결 요청 " + attempts + "회째)");
+                else if (earlyRequested) aaWakeFinish("연결됨", "AA 연결됨(빠른 첫 연결 시도 뒤 늦게 이어짐)");
                 else aaWakeFinish("연결됨(순정)", "순정이 스스로 AA 를 연결함");
                 return;
             }
@@ -1352,7 +1488,7 @@ public final class ApDaemon {
             }
             long readySeq = watcher.readySentSeq, runningSeq = watcher.ppRunningSeq;
             if (readySeq > handledReadySeq) {
-                long after = Math.max(Math.max(readySeq, runningSeq), aaWakeBaselineSeq);   // 다시 깨우기는 동글이 돌아온 뒤의 "연결 시작"만 본다
+                long after = Math.max(Math.max(Math.max(readySeq, runningSeq), aaWakeBaselineSeq), earlyIgnoreSeq);   // 다시 깨우기는 동글이 돌아온 뒤, 빠른 시도 뒤의 "연결 시작"만 본다
                 boolean stockStarted = watcher.stockConnectSeq > after || watcher.startRequestSeq > after;
                 boolean missed = runningSeq > readySeq;               // 준비 신호가 폰 프로젝션 시작보다 먼저 → 놓침
                 long sinceSignal = now() - (missed ? watcher.ppRunningAt : watcher.readySentAt);
@@ -1361,35 +1497,67 @@ public final class ApDaemon {
                     act = false; handledReadySeq = readySeq;
                     if (!stockLogged) { log("AA 깨우기: 순정이 연결을 시작함 — 결과를 기다림"); stockLogged = true; }
                 } else if (runningSeq == 0) {
+                    // 폰 프로젝션이 아직 안 뜸: 빠른 첫 연결 시도(설정)를 한 번 해 보고, 안 되면 시작 줄을 기다린다
+                    if (!manual && !aaRewaking && readySeq != earlyTriedSeq && settingOn("fast-first")) {
+                        long earlyAt = watcher.readySentAt + aaEarlyDelayMs;
+                        if (now() < earlyAt) wakeDeadline = earlyAt;
+                        else {
+                            earlyTriedSeq = readySeq;
+                            String busy = aaBusyReason(projection, mode);
+                            String phone = busy == null ? pickAaPhone(aaPhones, connectedBtDevices(projection, watcher), watcher.btConnectedPrefix) : null;
+                            if (busy != null) log("AA 깨우기: " + busy + " — 빠른 첫 연결 시도는 건너뜀");
+                            else if (phone == null) log("AA 깨우기: 연결할 폰 주소를 몰라 빠른 첫 연결 시도는 건너뜀");
+                            else {
+                                log("AA 깨우기: 폰 준비 신호 직후 바로 연결 요청(빠른 첫 연결 시도 — 순정 폰 프로젝션이 아직 안 뜸)");
+                                long seqBefore = watcher.seq;
+                                earlyRequested = aaConnectPP(projection, phone, "빠른 시도");
+                                if (earlyRequested && aaWatchEarly(projection, watcher, seqBefore)) {
+                                    aaWakeFinish("연결됨", "AA 연결됨(빠른 첫 연결 시도)"); return;
+                                }
+                                earlyIgnoreSeq = watcher.seq;
+                            }
+                            continue;
+                        }
+                    }
                     act = now() - watcher.readySentAt >= 10000 && processRunning(PP_PROCESS);   // 시작 줄을 못 본 경우
-                } else act = missed ? sinceSignal >= aaRunningSettleMs : sinceSignal >= aaStockGraceMs;
-                if (act && aaRewaking && now() - eventWaitStart < aaStockGraceMs) act = false;   // 다시 깨우기: 핫스팟이 돌아온 뒤 순정에 몇 초를 먼저 준다
+                } else {
+                    long settle = missed ? aaRunningSettleMs : aaStockGraceMs;
+                    act = sinceSignal >= settle;
+                    if (!act) wakeDeadline = now() + (settle - sinceSignal);   // 정해 둔 때 바로 깨어나게
+                }
+                if (act && aaRewaking && now() - eventWaitStart < aaStockGraceMs) {   // 다시 깨우기: 핫스팟이 돌아온 뒤 순정에 몇 초를 먼저 준다
+                    act = false; wakeDeadline = eventWaitStart + aaStockGraceMs;
+                }
                 if (act) {
                     handledReadySeq = readySeq;
                     String busy; long busyStart = now(); boolean busyLogged = false;
-                    while ((busy = aaBusyReason(projection, mode)) != null && now() - busyStart < aaBusyWaitMs) {
+                    while (!aaStopNow(manual) && (busy = aaBusyReason(projection, mode)) != null && now() - busyStart < aaBusyWaitMs) {
                         if (!busyLogged) { log("AA 깨우기: " + busy + " — 끝나면 시도"); busyLogged = true; }
                         sleep(aaPollMs);
                     }
-                    if (aaSessionActive(projection)) continue;
+                    if (aaStopNow(manual) || aaSessionActive(projection)) continue;   // 위에서 그만두거나 결과를 적음
                     if (attempts >= aaMaxConnects) { aaWakeFinish("연결 안 됨", "연결 요청 " + attempts + "회로 연결되지 않음 — 그만둠"); return; }
                     String phone = pickAaPhone(aaPhones, connectedBtDevices(projection, watcher), watcher.btConnectedPrefix);
                     if (phone == null) { log("AA 깨우기: 연결할 폰 주소를 모름 — 순정에 맡김"); continue; }
-                    log("AA 깨우기: " + (missed ? "폰 프로젝션이 AA 앱의 준비 신호를 놓침 — 바로 연결 요청"
+                    log("AA 깨우기: " + (aaRewaking ? "핫스팟이 돌아온 뒤 " + (aaStockGraceMs / 1000) + "초 동안 순정이 연결하지 않음 — 연결 요청"
+                                         : missed ? "폰 프로젝션이 AA 앱의 준비 신호를 놓침 — 바로 연결 요청"
                                                   : "준비 신호 뒤 " + (aaStockGraceMs / 1000) + "초 동안 순정이 연결하지 않음 — 연결 요청"));
                     long seqBefore = watcher.seq;
                     attempts++;
                     if (aaConnectPP(projection, phone, attempts) && aaWatchAfterConnect(projection, watcher, seqBefore)) {
                         aaWakeFinish("연결됨", "AA 연결됨(연결 요청 " + attempts + "회째)"); return;
                     }
-                    if (watcher.notReadySeq > seqBefore && !sppAsked) {   // AA 앱이 채널이 없다고 함 → 블루투스 채널 다시 요청, 새 준비 신호를 기다림
+                    if (watcher.notReadySeq > seqBefore && !sppAsked && !aaStopNow(manual)) {   // AA 앱이 채널이 없다고 함 → 블루투스 채널 다시 요청, 새 준비 신호를 기다림
                         sppAsked = true;
                         try { projection.call("requestConnectSPP", new Class<?>[] { String.class }, phone); log("AA 깨우기: 폰과의 블루투스 채널(SPP) 다시 요청 — 새 준비 신호를 기다림"); }
                         catch (Throwable failed) { log("AA 깨우기: requestConnectSPP 호출 실패 — " + rootCause(failed)); }
                     }
                 }
             }
-            sleep(aaPollMs);
+            long waitMs = aaPollMs;
+            if (wakeDeadline > 0) waitMs = Math.max(10, Math.min(waitMs, wakeDeadline - now()));
+            if (watcher.eventSeq != loopSeq) sleep(Math.min(aaMinLoopMs, waitMs));   // 이번 반복 중에 사건이 또 생겼으면 잠깐만 쉬고 다시 봄
+            else watcher.awaitChange(loopSeq, waitMs);                // 새 사건(준비·시작·결과 줄)이 오면 바로 깨어남
         }
     }
 
@@ -1406,6 +1574,7 @@ public final class ApDaemon {
             if (!aaConnectPP(projection, phone, attempt)) { aaWakeFinish("호출 실패", "순정 프로젝션 호출이 안 돼 그만둠"); return; }
             if (aaWatchAfterConnect(projection, watcher, seqBefore)) { aaWakeFinish("연결됨", "AA 연결됨(연결 요청 " + attempt + "회째)"); return; }
             if (attempt == 1) {
+                if (aaStopNow(manual)) continue;                      // 다음 바퀴 처음에서 그만둠을 적음
                 try { projection.call("requestConnectSPP", new Class<?>[] { String.class }, phone); log("AA 깨우기: 폰과의 블루투스 채널(SPP) 다시 요청"); }
                 catch (Throwable failed) { log("AA 깨우기: requestConnectSPP 호출 실패 — " + rootCause(failed)); }
                 if (aaWaitSession(projection, manual ? 0 : aaSppWaitMs)) { aaWakeFinish("연결됨", "AA 연결됨(블루투스 채널 다시 요청 뒤)"); return; }
@@ -1420,14 +1589,34 @@ public final class ApDaemon {
     private boolean linkActive;
     private long logWatcherStartedAt = -1;
     private long linkSince = -1, linkLostAt = -1, linkKernelMark = -1;
+    private long linkStartedAt = -1;                                  // 연결이 (끊긴 뒤 다시) 시작된 때(짧은 끊김으로는 바뀌지 않음)
+    private String linkConnection = "";                               // 마지막으로 본 무선 AA TCP 연결(다시 붙으면 바뀜)
+    private long linkConnectionSince = -1;                            // 그 연결을 처음 본 때
     private long lastDropCountedAt = -1;                              // 마지막으로 센 끊김이 시작된 때
     private long sessionDropHandledAt = -1;                           // 이미 따져 본 순정 끊김 줄의 때
     private volatile int linkDrops;
     private volatile String linkState = "없음";
     private String repairSkipped;                                     // 자동 복구를 꺼 둬서 건너뛴 이유(같은 이유는 한 번만 기록)
     static long linkLostConfirmMs = 3000;
+    static long kernelWindowMs = 60000;                               // 끊김 때 커널 줄은 이만큼 안의 것만
+    // 끊김 진단: AA 연결 중 동글 수치를 1초마다 메모리에만 담아 두고, 끊기면 직전 구간을 표로 남긴다
+    static long linkSampleEveryMs = 1000, linkDumpBeforeMs = 12000, linkDumpAfterMs = 3000;
+    static int linkSampleKeep = 30, linkDumpMax = 20;
+    static final class LinkSample {
+        long time;
+        long rxPackets = -1, txPackets = -1;                         // 폰에서 받은·폰으로 보낸 데이터 패킷 누계(모르면 -1)
+        long rssi = Long.MIN_VALUE, strength = -1;                    // 수신 신호(rssi, 세기 %)
+        long sleepQueue = -1, txQueue = -1;                           // 폰이 절전이라 쌓아 둔 패킷, 보내려고 기다리는 패킷
+        int cpuBusy = -1;                                             // 헤드유닛 CPU 사용률 %(앞 표본과의 차이)
+        String txRate = "";
+    }
+    private final java.util.ArrayDeque<LinkSample> linkSamples = new java.util.ArrayDeque<LinkSample>();
+    private long linkSampledAt = -1, cpuTotalPrev = -1, cpuIdlePrev = -1;
+    private int linkDumps;                                            // 이번 시동에 남긴 동글 수치 표 수
     // 짧은 끊김: 연결 감시에 1초 이상 안 보였다가 3초 안에 다시 보이거나, 순정 기록에 끊김이 있는데 감시에는 계속 붙어 있던 경우
     static long shortDropMinMs = 1000, sessionDropMergeMs = 10000, sessionDropSettleMs = 5000, sessionDropMatchMs = 5000;
+    static long sessionDropGiveUpMs = 20000;                          // 순정 끊김 줄 뒤에도 같은 연결이 이만큼 이어지면 끊김이 아님
+    static long linkOnlyAfterMs = 60000;                              // 연결이 이만큼 이어지면 기록을 끊김 원인 줄만으로
     static String spanText(long ms) {
         long seconds = Math.max(0, ms) / 1000;
         return seconds >= 60 ? (seconds / 60) + "분 " + (seconds % 60) + "초" : seconds + "초";
@@ -1436,12 +1625,16 @@ public final class ApDaemon {
         return "연결됨".equals(aaWakeResult) ? "연결됨(자동 연결 보조)" : "연결됨(순정)";
     }
     void trackLink(long time, int state) {
-        boolean active = projectionActive();
+        if (linkActive && settingOn("link-log")) sampleLink(time);   // 끊김 원인 기록이 켜져 있을 때만
+        String connection = projectionConnection();
+        boolean active = connection != null;
+        if (active && !connection.equals(linkConnection)) { linkConnection = connection; linkConnectionSince = time; }
         if (active) {
             AaLogWatcher watcher = aaWatcher;
             if (!linkActive) {
                 linkLostAt = -1;
-                linkActive = true; linkSince = time; linkState = "연결됨";
+                linkActive = true; linkSince = time; linkStartedAt = time; linkState = "연결됨";
+                linkSamples.clear(); linkSampledAt = -1; cpuTotalPrev = -1; cpuIdlePrev = -1;   // 지난 연결의 표본과 견주지 않게
                 if (watcher != null) sessionDropHandledAt = watcher.sessionDropAt;   // 지난 연결이 끊길 때 찍힌 순정 줄은 이미 처리됨
                 log("AA 연결 시작" + (linkDrops > 0 ? "(다시 붙음, 이번 시동 끊김 " + linkDrops + "회)" : "") + " — 부팅 뒤 " + uptimeSeconds() + "초");
                 String result = aaWakeResult;
@@ -1453,13 +1646,21 @@ public final class ApDaemon {
                 linkLostAt = -1;
                 if (lostMs >= shortDropMinMs) countShortDrop(time, lossStart, "약 " + Math.max(1, Math.round(lostMs / 1000.0)) + "초 만에 다시 붙음");
             } else if (watcher != null && watcher.sessionDropAt > sessionDropHandledAt
-                    && time - watcher.sessionDropAt >= sessionDropSettleMs && !accStopped && !stopRequested()) {
+                    && time - watcher.sessionDropAt >= sessionDropSettleMs && !accStopped && !stopRequested()
+                    && (lastPowerValue == POWER_ON || lastPowerValue < 0)) {   // 시동을 끄는 중(2·6)에 찍힌 끊김 줄은 세지 않음
                 long dropAt = watcher.sessionDropAt;
-                sessionDropHandledAt = dropAt;
-                if (lastDropCountedAt < 0 || Math.abs(dropAt - lastDropCountedAt) > sessionDropMatchMs)
-                    countShortDrop(time, dropAt, "순정 기록으로 확인, 바로 다시 붙음");
+                boolean counted = lastDropCountedAt >= 0 && lastDropCountedAt >= dropAt - sessionDropMatchMs;   // 이 줄 무렵이나 그 뒤에 연결 감시로 이미 센 끊김
+                boolean previousSession = dropAt - linkStartedAt <= sessionDropMatchMs;      // 다시 붙은 직후 찍힌 지난 연결의 끊김 줄
+                boolean renewed = linkConnectionSince > linkStartedAt
+                        && Math.abs(linkConnectionSince - dropAt) <= sessionDropMatchMs;   // 이 줄 무렵(앞뒤 5초) 연결이 새로 바뀜 = 틱 사이에 끊겼다 다시 붙음
+                if (counted || previousSession) sessionDropHandledAt = dropAt;
+                else if (renewed) { sessionDropHandledAt = dropAt; countShortDrop(time, dropAt, "순정 기록으로 확인, 바로 다시 붙음"); }
+                else if (time - dropAt >= sessionDropGiveUpMs) {          // 그 사이 끊기면 아래 완전 끊김에서, 짧게 끊기면 위에서 처리됨
+                    sessionDropHandledAt = dropAt;
+                    log("AA 연결: 순정이 끊김 줄을 적었지만 그 무렵 연결이 끊기거나 바뀌지 않고 이어짐 — 끊김으로 세지 않음");
+                }
             }
-            if (watcher != null && !watcher.linkOnly && time - linkSince >= 60000 && !aaWakeRunning) watcher.linkOnly = true;   // 연결 1분 뒤부터는 끊김 원인 줄만
+            if (watcher != null && !watcher.linkOnly && time - linkSince >= linkOnlyAfterMs && !aaWakeRunning) watcher.linkOnly = true;   // 연결 1분 뒤부터는 끊김 원인 줄만
             return;
         }
         if (!linkActive) return;
@@ -1467,12 +1668,15 @@ public final class ApDaemon {
         if (time - linkLostAt < linkLostConfirmMs) return;
         linkActive = false;
         lastDropCountedAt = linkLostAt;
+        AaLogWatcher dropWatcher = aaWatcher;
+        if (dropWatcher != null) sessionDropHandledAt = Math.max(sessionDropHandledAt, dropWatcher.sessionDropAt);   // 이 끊김의 순정 줄은 여기서 셈
         String held = spanText(linkLostAt - linkSince);
         if (accStopped || stopRequested()) { linkState = "없음"; log("AA 연결 끝남(시동 꺼짐, " + held + " 유지)"); return; }
         if (state != AP_ENABLED) { linkState = "끊김"; log("AA 연결 끊김 — 핫스팟 상태 " + state + "(" + held + " 유지)"); putInfo("state-aa", "끊김 — 핫스팟이 꺼져 있음"); }
         else { linkState = "끊김"; linkDrops++; log("AA 연결 끊김(이번 시동 " + linkDrops + "회째, " + held + " 유지) — 핫스팟은 켜짐, wlan0 " + (ourWlan() ? "있음" : "없음")); putInfo("state-aa", "끊김 · 이번 시동 " + linkDrops + "회"); }
         if (!settingOn("link-log")) return;                           // "끊김 원인 기록"을 꺼 두면 커널 메시지·다시 붙는 과정은 남기지 않음
         logKernelAroundDrop();
+        if (state == AP_ENABLED) logLinkSamples(lastDropCountedAt);
         AaLogWatcher watcher = ensureLogWatcher();                    // 다시 붙는 과정도 기록
         watcher.keepAlive(aaLogKeepMs);
     }
@@ -1483,19 +1687,21 @@ public final class ApDaemon {
         log("AA 연결 잠깐 끊김(이번 시동 " + linkDrops + "회째, " + how + ", 앞서 " + spanText(lossStart - linkSince) + " 유지)");
         linkSince = time;
         putInfo("state-aa", linkInfoPrefix() + " · 이번 시동 끊김 " + linkDrops + "회");
-        if (settingOn("link-log")) logKernelAroundDrop();
+        if (settingOn("link-log")) { logKernelAroundDrop(); logLinkSamples(lossStart); }
     }
     // 커널 메시지 중 동글·USB·wlan0 줄(지난번 기록 뒤 것, 최대 12줄)
     void logKernelAroundDrop() {
         String[] lines = exec("dmesg").split("\n");
         List<String> picked = new ArrayList<String>();
         long newestMark = linkKernelMark;
+        long kernelNow = kernelNowMs();                               // 못 읽으면 시각으로 거르지 않음
         for (String line : lines) {
             String lower = line.toLowerCase();
             if (!(lower.contains("wlan0") || lower.contains("rtl8") || lower.contains("rtw_") || lower.contains("usb 1-1")
                   || lower.contains("dwc_otg") || lower.contains("usb disconnect") || lower.contains("reset high-speed"))) continue;
             long mark = kernelMark(line);
             if (mark >= 0 && mark <= linkKernelMark) continue;
+            if (mark >= 0 && kernelNow >= 0 && mark < kernelNow - kernelWindowMs) continue;   // 이번 끊김과 무관한 오래된 줄
             if (mark > newestMark) newestMark = mark;
             picked.add(line.trim());
         }
@@ -1503,6 +1709,121 @@ public final class ApDaemon {
         int from = Math.max(0, picked.size() - 12);
         if (picked.isEmpty()) log("  커널 메시지: 동글·USB·wlan0 관련 새 줄 없음");
         for (int index = from; index < picked.size(); index++) log("  커널: " + (picked.get(index).length() > 200 ? picked.get(index).substring(0, 200) : picked.get(index)));
+    }
+    // 동글 드라이버의 /proc 항목(폴더 이름은 드라이버마다 다름). 없으면 null
+    static String driverProcDir() {
+        for (String driverName : OUR_DRIVERS) {
+            String dir = "/proc/net/" + driverName + "/" + WLAN;
+            if (new File(root + dir).isDirectory()) return dir;
+        }
+        return null;
+    }
+    static boolean isPeerMac(String mac, String selfMac) {
+        return mac.length() >= 17 && !mac.startsWith("ff:ff:ff:ff:ff:ff") && !mac.startsWith("00:00:00:00:00:00")
+            && (selfMac.length() < 17 || !mac.startsWith(selfMac));   // 자기 주소를 못 읽었으면 그것으로는 거르지 않음
+    }
+    void sampleLink(long time) {
+        if (linkSampledAt >= 0 && time - linkSampledAt < linkSampleEveryMs) return;
+        boolean gap = linkSampledAt < 0 || time - linkSampledAt > linkSampleEveryMs * 5 / 2;   // 앞 표본과 이어지지 않음
+        linkSampledAt = time;
+        LinkSample sample = new LinkSample();
+        sample.time = time;
+        String dir = driverProcDir();
+        if (dir != null) {
+            String selfMac = readFirstLine("/sys/class/net/" + WLAN + "/address").toLowerCase();
+            // all_sta_info: "sta's macaddr:" 로 시작하는 기기별 묶음(방송용·자기 자신 묶음은 뺀다)
+            String[] stations = readText(dir + "/all_sta_info").split("sta's macaddr:");
+            for (int index = 1; index < stations.length; index++) {
+                String block = stations[index];
+                if (!isPeerMac(block.trim().toLowerCase(), selfMac)) continue;
+                long received = numberAfter(block, "rx_data_uc_pkts=", -1), sent = numberAfter(block, "tx_data_pkts=", -1);
+                if (received >= 0) sample.rxPackets = Math.max(0, sample.rxPackets) + received;
+                if (sent >= 0) sample.txPackets = Math.max(0, sample.txPackets) + sent;
+                sample.sleepQueue = Math.max(sample.sleepQueue, numberAfter(block, "sleepq_len=", -1));
+                long queued = 0;
+                for (String queue : new String[] { "vo_q_qcnt=", "vi_q_qcnt=", "be_q_qcnt=", "bk_q_qcnt=" }) queued += Math.max(0, numberAfter(block, queue, 0));
+                sample.txQueue = Math.max(sample.txQueue, queued);
+            }
+            String signal = readText(dir + "/rx_signal");
+            sample.rssi = numberAfter(signal, "rssi:", Long.MIN_VALUE);
+            sample.strength = numberAfter(signal, "signal_strength:", -1);
+            String txInfo = readText(dir + "/tx_info_msg");
+            String[] peers = txInfo.split("macaddr=");
+            for (int index = 1; index < peers.length && sample.txRate.length() == 0; index++)
+                if (isPeerMac(peers[index].trim().toLowerCase(), selfMac)) sample.txRate = valueAfter(peers[index], "Tx_Data_Rate=");
+        }
+        String cpu = readFirstLine("/proc/stat");                     // "cpu  user nice system idle iowait irq softirq ..."
+        if (cpu.startsWith("cpu ")) {
+            String[] fields = cpu.substring(4).trim().split("\\s+");
+            long total = 0, idle = 0;
+            for (int index = 0; index < fields.length; index++) {
+                try { long value = Long.parseLong(fields[index]); total += value; if (index == 3 || index == 4) idle += value; } catch (Exception notNumber) { }
+            }
+            if (!gap && cpuTotalPrev >= 0 && total > cpuTotalPrev) sample.cpuBusy = (int) (100 * ((total - cpuTotalPrev) - (idle - cpuIdlePrev)) / (total - cpuTotalPrev));
+            cpuTotalPrev = total; cpuIdlePrev = idle;
+        }
+        linkSamples.addLast(sample);
+        while (linkSamples.size() > linkSampleKeep) linkSamples.removeFirst();
+    }
+    // 앞 표본과의 차이. 모르거나, 표본 사이가 벌어졌거나, 재접속으로 누계가 처음부터 다시 세어지면 "-"
+    static String deltaText(LinkSample sample, LinkSample previous, boolean received) {
+        if (previous == null || sample.time - previous.time > linkSampleEveryMs * 5 / 2) return "-";
+        long now = received ? sample.rxPackets : sample.txPackets, before = received ? previous.rxPackets : previous.txPackets;
+        return now < 0 || before < 0 || now < before ? "-" : String.valueOf(now - before);
+    }
+    // 끊김 시작 전후의 동글 수치를 표로 남긴다(끊김 원인 기록이 켜져 있을 때)
+    void logLinkSamples(long lossStart) {
+        if (lossStart < 0) return;
+        if (linkDumps >= linkDumpMax) {
+            if (linkDumps == linkDumpMax) { linkDumps++; log("  동글 수치: 이번 시동에 " + linkDumpMax + "번 남겨 더 적지 않음"); }
+            return;
+        }
+        LinkSample previous = null;
+        List<String> rows = new ArrayList<String>();
+        boolean markedStart = false, anyDriverValue = false, anyCpuValue = false;
+        int rxStalled = 0, txStalled = 0, judged = 0, cpuPeak = -1;
+        long sleepPeak = -1, strengthLow = -1;
+        for (LinkSample sample : linkSamples) {
+            if (sample.time > lossStart + linkDumpAfterMs) break;
+            if (sample.time < lossStart - linkDumpBeforeMs) { previous = sample; continue; }
+            String received = deltaText(sample, previous, true);
+            String sent = deltaText(sample, previous, false);
+            if (sample.rxPackets >= 0 || sample.rssi != Long.MIN_VALUE) anyDriverValue = true;
+            if (sample.cpuBusy >= 0) anyCpuValue = true;
+            double offset = (sample.time - lossStart) / 1000.0;            // 끊김을 처음 본 때로부터 초(소수 한 자리: 앞뒤가 반올림으로 섞이지 않게)
+            String mark = "";
+            if (!markedStart && sample.time >= lossStart) { mark = "  ◀ 끊김"; markedStart = true; }
+            rows.add(String.format(java.util.Locale.US, "    %+5.1f초  받음 %5s  보냄 %5s  신호 %s  속도 %s  절전대기 %s  보낼대기 %s  CPU %s%s",
+                    offset, received, sent,
+                    sample.rssi == Long.MIN_VALUE ? "-" : sample.rssi + (sample.strength >= 0 ? "(" + sample.strength + "%)" : ""),
+                    sample.txRate.length() == 0 ? "-" : sample.txRate,
+                    sample.sleepQueue < 0 ? "-" : String.valueOf(sample.sleepQueue),
+                    sample.txQueue < 0 ? "-" : String.valueOf(sample.txQueue),
+                    sample.cpuBusy < 0 ? "-" : sample.cpuBusy + "%", mark));
+            // 요약: 끊김을 처음 본 때 직전 4초(끊긴 뒤 표본은 0 이 당연해 넣지 않음)
+            boolean continuous = previous != null && sample.time - previous.time <= linkSampleEveryMs * 5 / 2;
+            if (continuous && sample.time >= lossStart - 4000 && sample.time < lossStart) {
+                judged++;
+                if ("0".equals(received)) rxStalled++;
+                if ("0".equals(sent)) txStalled++;
+                sleepPeak = Math.max(sleepPeak, sample.sleepQueue);
+                if (sample.strength >= 0) strengthLow = strengthLow < 0 ? sample.strength : Math.min(strengthLow, sample.strength);
+                cpuPeak = Math.max(cpuPeak, sample.cpuBusy);
+            }
+            previous = sample;
+        }
+        linkDumps++;
+        if (rows.isEmpty()) { log("  동글 수치: 끊기기 전 표본 없음"); return; }
+        if (!anyDriverValue && !anyCpuValue) { log("  동글 수치: 읽을 수 있는 값이 없음(드라이버 진단 항목 없음)"); return; }
+        if (!anyDriverValue) log("  동글 수치: 이 드라이버에서 송수신 값을 읽지 못함 — CPU 만 남김");
+        log("  동글 수치(1초 간격, 받음·보냄 = 폰과 주고받은 데이터 패킷 수):");
+        for (String row : rows) log(row);
+        if (judged > 0) {
+            String summary = (anyDriverValue ? ", 받음 0 이 " + rxStalled + "초, 보냄 0 이 " + txStalled + "초" : "")
+                + (sleepPeak >= 0 ? ", 절전대기 최대 " + sleepPeak : "") + (strengthLow >= 0 ? ", 신호 세기 최저 " + strengthLow + "%" : "")
+                + (cpuPeak >= 0 ? ", CPU 최고 " + cpuPeak + "%" : "");
+            if (summary.length() > 0) log("  요약(참고): 끊기기 직전 " + judged + "초" + summary);
+        }
     }
     // "<6>[  684.759534] ..." → 684759 (밀리초), 못 읽으면 -1
     static long kernelMark(String line) {

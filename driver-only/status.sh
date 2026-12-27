@@ -69,7 +69,7 @@ full_report() {
     echo "modules:" $(ls "$modules" 2>/dev/null)
     if [ -f "$settings_file" ]; then
         settings_text=''
-        for setting_pair in "aa-wake:1:자동 연결 보조" "auto-repair:1:핫스팟 자동 복구" "link-log:1:끊김 원인 기록" "keep-hotspot:0:시동 꺼도 핫스팟 유지"; do
+        for setting_pair in "aa-wake:1:자동 연결 보조" "auto-repair:1:핫스팟 자동 복구" "link-log:1:끊김 원인 기록" "keep-hotspot:0:시동 꺼도 핫스팟 유지" "fast-first:1:빠른 첫 연결 시도"; do
             setting_key=${setting_pair%%:*}; setting_rest=${setting_pair#*:}
             setting_get "$setting_key" "${setting_rest%%:*}"
             case "$setting_value" in 0) setting_state=끔 ;; *) setting_state=켬 ;; esac

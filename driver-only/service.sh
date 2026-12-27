@@ -158,6 +158,8 @@ hal_dropped=0           # 이번 부팅에 순정 HAL 이 대역 bcmdhd 를 내�
 hal_stub_used=0         # 이번 부팅에 대역 bcmdhd 를 올린 적이 있음(= 이 차는 내장 칩 없이 동글로 씀)
 hal_swap_count=0        # 동글이 빠진 사이 순정 HAL 이 올린 순정 bcmdhd 를 대역으로 바꾼 횟수
 hal_swap_max=5
+hal_real_since=''       # 순정 bcmdhd 가 올라가 있는 것을 처음 본 때(부팅 뒤 초)
+hal_chip_wait=10        # 내장 칩 망(wlan1·p2p0)이 늦게 생기는 경우를 기다리는 시간(초) — 그 전에는 동글만 있는 차로 보지 않음
 hal_gate_checked_at=''
 
 wlan_ifindex() { wlan_index=''; [ -r /sys/class/net/$ifname/ifindex ] && read -r wlan_index < /sys/class/net/$ifname/ifindex; }
@@ -175,16 +177,20 @@ hal_tick() {
         fi
     fi
     if hal_loaded && ! hal_is_ours; then
+        [ -n "$hal_real_since" ] || hal_real_since=$(uptime_s)
         # 동글이 빠진 사이(예: USB 저장하려고 메모리로 바꿔 꽂음) 누가 핫스팟을 켜려 하면, 게이트가 wlan0 을 못 봐서
         # 순정 HAL 이 /system/wifi/bcmdhd.ko(내장 칩용 진짜 드라이버)를 올려 둔다. 이 차에는 내장 칩이 없으므로
         # 이번 부팅에 대역 모듈을 이미 쓴 적이 있고 wlan0 이 동글 것이면, 그 순정 모듈을 내리고 대역 모듈로 바꾼다.
         # (내장 칩이 있는 차라면 순정 드라이버가 wlan0 을 만들어 wlan_is_ours 가 거짓 → 손대지 않음)
         # USB 메모리로 설치한 직후처럼 동글 없이 서비스가 시작해 순정 bcmdhd 가 먼저 올라가 있던 경우: 동글을 꽂아 wlan0 이
         # 동글 것이 되고, 순정 드라이버가 만든 망(wlan1·p2p0)도 없으면 내장 칩이 없는 차로 보고 똑같이 바꾼다.
+        # 순정 bcmdhd 가 막 올라와 망을 아직 못 만든 때일 수 있어, 처음 본 뒤 hal_chip_wait 초가 지나서도 없을 때만.
         hal_swap_ok=0
+        hal_chip_nets=0
+        { [ -e /sys/class/net/wlan1 ] || [ -e /sys/class/net/p2p0 ]; } && hal_chip_nets=1
         if wlan_present && wlan_is_ours && [ $hal_swap_count -lt $hal_swap_max ]; then
             if [ $hal_stub_used -eq 1 ]; then hal_swap_ok=1
-            elif [ ! -e /sys/class/net/wlan1 ] && [ ! -e /sys/class/net/p2p0 ]; then hal_swap_ok=1; fi
+            elif [ $hal_chip_nets -eq 0 ] && [ $(( $(uptime_s) - hal_real_since )) -ge $hal_chip_wait ]; then hal_swap_ok=1; fi
         fi
         if [ $hal_swap_ok -eq 1 ]; then
             hal_swap_count=$((hal_swap_count + 1))
@@ -195,18 +201,22 @@ hal_tick() {
             fi
             "$rmmod_bin" $hal_module 2>/dev/null
             if hal_loaded; then say "순정 bcmdhd 를 내리지 못함 — 그대로 둠"; return 0; fi
-            hal_was_loaded=0; hal_dropped=0; hal_absent_since=''; hal_fail_count=0
+            hal_was_loaded=0; hal_dropped=0; hal_absent_since=''; hal_fail_count=0; hal_real_since=''
             # 아래로 이어져 대역 모듈을 바로 올린다
         else
-            if [ $hal_stub_used -eq 1 ]; then
-                say_once realbcmdhd "동글이 빠진 사이 순정 HAL 이 순정 bcmdhd 를 올림 — 동글을 다시 꽂으면 대역 모듈로 바꿈"
+            if [ $hal_swap_count -ge $hal_swap_max ]; then
+                say_once realbcmdhd-limit "순정 bcmdhd 를 대역 모듈로 바꾼 횟수가 이번 부팅에 $hal_swap_max번이 되어 더 바꾸지 않음 — 재부팅하면 다시 시도"
+            elif [ $hal_stub_used -eq 1 ]; then
+                say_once realbcmdhd-gone "동글이 빠진 사이 순정 HAL 이 순정 bcmdhd 를 올림 — 동글을 다시 꽂으면 대역 모듈로 바꿈"
             elif wlan_present && wlan_is_ours; then
-                say_once realbcmdhd-chip "순정 bcmdhd 가 망(wlan1·p2p0)을 만들어 둠 — 내장 칩 차로 보고 대역 모듈을 쓰지 않음"
+                [ $hal_chip_nets -eq 1 ] && say_once realbcmdhd-chip "순정 bcmdhd 가 망(wlan1·p2p0)을 만들어 둠 — 내장 칩 차로 보고 대역 모듈을 쓰지 않음"
             else
-                say_once realbcmdhd "순정 bcmdhd 드라이버가 올라가 있음 — 동글을 꽂아 wlan0 이 생기면 대역 모듈로 바꿈(내장 칩 차라면 그대로 둠)"
+                say_once realbcmdhd-wait "순정 bcmdhd 드라이버가 올라가 있음 — 동글을 꽂아 wlan0 이 생기면 대역 모듈로 바꿈(내장 칩 차라면 그대로 둠)"
             fi
             return 0
         fi
+    else
+        hal_real_since=''
     fi
     if ! { wlan_present && wlan_is_ours; }; then hal_absent_since=''; return 0; fi
     wlan_ifindex
