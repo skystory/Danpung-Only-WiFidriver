@@ -14,6 +14,21 @@ for running_pidfile in "$service_pidfile" "$apd_pidfile"; do
         while [ $wait_count -lt 10 ] && [ -d "/proc/$running_pid" ]; do sleep 1; wait_count=$((wait_count + 1)); done
     fi
 done
+# "덜 급한 앱 쉬게 하기"로 꺼 둔 순정 수신부를 처음 상태로 되돌린다(우리가 끈 기록이 있을 때만). 데몬 프로그램으로 안 되면 pm 으로
+quiet_record=$run_dir/quiet-receivers
+if [ -s "$quiet_record" ]; then
+    java_env
+    if [ -f "$app/bin/danpungwifi.dex" ]; then
+        CLASSPATH=$app/bin/danpungwifi.dex /system/bin/app_process /system/bin danpungwifi.ApDaemon quiet-restore
+    fi
+    if [ -s "$quiet_record" ]; then
+        quiet_failed=0
+        while IFS= read -r quiet_receiver; do
+            case "$quiet_receiver" in com.android.*/*.receivers.SearchReceiver) pm enable "$quiet_receiver" </dev/null || quiet_failed=1 ;; esac
+        done < "$quiet_record"
+        [ $quiet_failed -eq 0 ] && rm -f "$quiet_record"
+    fi
+fi
 guard_release
 # 대역 bcmdhd 는 우리 것일 때만 내리고, 순정 HAL 이 "드라이버 없음"으로 보게 한다
 if hal_loaded && hal_is_ours; then
@@ -27,6 +42,7 @@ rm -rf "$run_dir/var" "$module_cache_root"        # 핫스팟 데몬 파일, 풀
 rm -f "$run_dir"/variant.* 2>/dev/null
 rm -f "$tryfile" "$modfile" "$gbus_file" "$report_file" "$service_pidfile" "$apd_pidfile" "$run_dir/wifihelper" \
       "$panic_checked_file" "$state_dir"/off.* "$state_dir"/fail.* \
-      "$state_dir/wlan.log" "$state_dir/wlan.log.prev" "$state_dir/wlan.boot"
+      "$state_dir/wlan.log" "$state_dir/wlan.log.prev" "$state_dir/wlan.boot" \
+      "$run_dir/bootdiag.txt" "$run_dir/bootdiag.txt.tmp"
 rmdir "$run_dir" 2>/dev/null
 echo "AOA guard released ($guard_released), stock Wi-Fi link removed. Reboot to unload the dongle driver"

@@ -9,8 +9,8 @@
 #     status.sh --report       요약 + 전체 리포트(@report). 새로고침 버튼·리포트 탭
 #     status.sh --log wlan|ap  서비스 로그 끝부분(최대 64KB)
 #     status.sh --clear-logs   상태 화면 3개 탭의 로그를 모두 비움: 드라이버 로그(wlan)·핫스팟 로그(ap)·리포트(status),
-#                              회전된 .1 포함. 리포트의 커널 메시지도 이 시점 이후 줄만 보이게 표시를 남긴다
-#   인자 없이 부르면(USB 저장): 리포트 + 드라이버 로그 전체 + 핫스팟 로그 전체를 USB 파일 하나에 저장하고 토스트 요약 출력.
+#                              회전된 .1 포함. 리포트의 커널 메시지도 이 시점 이후 줄만 보이게 표시를 남긴다. 부팅 진단도 지움
+#   인자 없이 부르면(USB 저장): 리포트 + 드라이버 로그 전체 + 핫스팟 로그 전체 + 부팅 진단을 USB 파일 하나에 저장하고 토스트 요약 출력.
 PATH=$PATH:/system/bin:/system/xbin
 case "$0" in */*) app=${0%/*} ;; *) app=. ;; esac
 . "$app/wifi.sh"
@@ -27,6 +27,7 @@ case "$1" in
             if [ -f "$log_path" ]; then : > "$log_path" && cleared_count=$((cleared_count + 1)); fi
             [ -f "$log_path.1" ] && rm -f "$log_path.1"
         done
+        rm -f "$boot_diag_file"
         # 커널 메시지는 시스템 것이라 지우지 않고(dmesg -c 안 씀), 마지막 줄의 초를 적어 리포트에서 그 뒤만 보여 준다
         kernel_last_line=$(dmesg 2>/dev/null | { last_line=''; while IFS= read -r kernel_line; do last_line=$kernel_line; done; echo "$last_line"; })
         kernel_line_seconds "$kernel_last_line"
@@ -69,7 +70,7 @@ full_report() {
     echo "modules:" $(ls "$modules" 2>/dev/null)
     if [ -f "$settings_file" ]; then
         settings_text=''
-        for setting_pair in "aa-wake:1:자동 연결 보조" "auto-repair:1:핫스팟 자동 복구" "link-log:1:끊김 원인 기록" "keep-hotspot:0:시동 꺼도 핫스팟 유지" "fast-first:1:빠른 첫 연결 시도"; do
+        for setting_pair in "aa-wake:1:자동 연결 보조" "auto-repair:1:핫스팟 자동 복구" "link-log:1:끊김 원인 기록" "keep-hotspot:0:시동 꺼도 핫스팟 유지" "fast-first:1:빠른 첫 연결 시도" "bt-early:0:블루투스 먼저 깨우기(실험)" "quiet-apps:0:덜 급한 앱 쉬게 하기(실험)" "boot-diag:0:부팅 진단 기록"; do
             setting_key=${setting_pair%%:*}; setting_rest=${setting_pair#*:}
             setting_get "$setting_key" "${setting_rest%%:*}"
             case "$setting_value" in 0) setting_state=끔 ;; *) setting_state=켬 ;; esac
@@ -210,11 +211,33 @@ print_whole_log() {
     [ -s "$whole_log_path" ] && cat "$whole_log_path"
     return 0
 }
-# 상태 화면 3개 탭(리포트·핫스팟 로그·드라이버 로그)을 한 파일로
+# 부팅 진단(시동을 켠 마지막 부팅): 데몬이 부팅 뒤 90초 동안 순정 블루투스·폰 프로젝션이 뜨는 시각을 모아 둔 것.
+# 시동이 꺼진 채 깨어난 부팅은 지난 진단을 그대로 두므로, 파일 머리의 기록 시각으로 어느 부팅인지 본다
+print_boot_diag() {
+    echo
+    echo "======== 부팅 진단 ($boot_diag_file) ========"
+    if [ -s "$boot_diag_file" ]; then
+        # 진단 머리의 부팅 ID 와 지금 부팅 ID(앞 8자)를 비교해 어느 부팅의 기록인지 먼저 적음
+        # (헤드유닛에는 sed·cut 이 없을 수 있어 셸만 씀)
+        diag_boot_id=''; current_boot_id=''
+        while IFS= read -r diag_line; do
+            case "$diag_line" in "부팅 ID: "*) diag_boot_id=${diag_line#"부팅 ID: "}; diag_boot_id=${diag_boot_id%% *}; break ;; "-- "*) break ;; esac
+        done < "$boot_diag_file"
+        read -r current_boot_id < /proc/sys/kernel/random/boot_id 2>/dev/null
+        current_boot_id=${current_boot_id%"${current_boot_id#????????}"}
+        if [ -n "$diag_boot_id" ] && [ -n "$current_boot_id" ]; then
+            if [ "$diag_boot_id" = "$current_boot_id" ]; then echo "(이번 부팅의 기록)"; else echo "(지난 부팅의 기록 — 이번 부팅은 시동이 꺼진 채 깨어났거나, 아직 부팅 뒤 90초 전이거나, 데몬이 늦게 켜져 기록하지 않음)"; fi
+        fi
+        cat "$boot_diag_file"
+    else echo "(없음 — 설정 '부팅 진단 기록'이 꺼져 있거나(기본 꺼짐, 켜면 다음 부팅부터), 켠 뒤 시동을 켠 부팅이 아직 없거나, 부팅 뒤 90초가 아직 안 지났거나, 데몬이 부팅 1분 뒤에 켜졌거나(설치 직후 등), 로그 삭제로 지움)"; fi
+    return 0
+}
+# 상태 화면 3개 탭(리포트·핫스팟 로그·드라이버 로그)과 부팅 진단을 한 파일로
 all_tabs_report() {
     cat "$report_tmp"
     print_whole_log "$log_dir/ap.log" "핫스팟 로그 탭"
     print_whole_log "$service_log" "드라이버 로그 탭"
+    print_boot_diag
 }
 
 # 판정을 먼저 계산(리포트와 토스트가 같은 결과를 쓰도록)
@@ -311,7 +334,7 @@ if [ -n "$app_mode" ]; then
     fi
     case "$aa_wake_value" in
         연결됨*|"이미 연결됨") aa_level=ok ;;
-        "연결 안 됨"|"호출 실패"|"서비스 없음"|오류) aa_level=warn ;;
+        "연결 안 됨"|"호출 실패"|"서비스 없음"|"AA 채널 없음"|오류) aa_level=warn ;;
         *) aa_level=info ;;
     esac
     # 지금 AA 세션이 있으면 "연결 중", 이번 시동에 끊긴 횟수(시동·핫스팟이 켜진 채 끊김)
@@ -359,7 +382,7 @@ fi
 
 full_report > "$report_tmp" 2>&1
 
-# 꽂혀 있는(마운트된) USB 에 리포트 + 두 로그 전체를 한 파일로 저장 (NEMESIS 의 status 로그에는 리포트만 — 로그는 wlan·ap 로그에 따로 있음)
+# 꽂혀 있는(마운트된) USB 에 리포트 + 두 로그 전체 + 부팅 진단을 한 파일로 저장 (NEMESIS 의 status 로그에는 리포트만 — 로그는 wlan·ap 로그에 따로 있음)
 usb_saved=''
 for usb_root in /storage/usb0 /storage/usb1 /storage/usb2 /storage/usb3; do
     mounted=0
@@ -380,7 +403,7 @@ echo "$dongle_text / $driver_text / $wlan_text"
 echo "결과: $verdict"
 echo "$hal_text / $ap_text / $danpung_short"
 if [ -n "$usb_saved" ]; then
-    echo "저장: USB의 $usb_report_name (리포트·핫스팟 로그·드라이버 로그)"
+    echo "저장: USB의 $usb_report_name (리포트·핫스팟 로그·드라이버 로그·부팅 진단)"
 else
     echo "리포트: USB 를 찾지 못함 — NEMESIS 로그 > $pkg_name > status 에만 저장"
 fi

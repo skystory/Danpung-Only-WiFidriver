@@ -32,6 +32,7 @@ import java.util.Map;
  *   - AA 깨우기(시동 한 번에 1회): 핫스팟 준비 완료 뒤에도 AA 가 저절로 붙지 않으면 순정 프로젝션 서비스
  *     (phoneprojection, IPPManager)에 connectPP(2=AA, 폰 BT 주소) 를 부탁한다. 안 되면 requestConnectSPP 1회 후 다시 1회.
  *     (콜드 부팅 때 폰이 "핫스팟 없음" 을 받고 포기한 경우를 되살림. 통화·후진 중·이미 연결됨·순정 AA 설정 꺼짐이면 하지 않음)
+ *     폰 블루투스는 붙었는데 AA 준비 신호가 25초 동안 없으면(폰이 AA 무선 채널을 열지 않음) requestConnectSPP 를 먼저 1회.
  *   - 네트워크: eth0 의 192.168.0.x 주소 삭제, 핫스팟이 켜져 있는 동안 ip rule 9780(192.168.0.0/24), 9781(wlan0 대역) → main
  * SSID·비밀번호는 로그에 남기지 않는다.
  *
@@ -61,6 +62,11 @@ public final class ApDaemon {
     static long aaServiceWaitMs = 60000, aaServiceSettleMs = 3000, aaRunningSettleMs = 200, aaPhoneWaitMs = 180000,
                 aaGraceMissedMs = 500, aaGraceConnectedMs = 2000, aaGraceNewPhoneMs = 10000, aaWatchMs = 30000, aaStockGraceMs = 4000,
                 aaNoReactionMs = 12000, aaSppWaitMs = 24000, aaBusyWaitMs = 60000, aaApBackWaitMs = 30000, aaPollMs = 500;
+    // 폰 블루투스는 붙었는데 AA 앱의 "준비 1"이 이만큼 없으면(폰이 AA 무선 채널을 열지 않음) 블루투스 채널(SPP)을 한 번 다시 요청.
+    // 차에서 순정은 이 경우 4분쯤 뒤에야 스스로 다시 연결했다(12-28 18:51 부팅). 정상일 때 준비 신호는 블루투스 연결 전후 몇 초 안에 온다
+    static long aaSppNudgeMs = 25000;
+    static long aaReadyNearBtMs = 15000;                              // 블루투스 연결 줄 앞 이만큼 안에 "준비 1" 이 있었으면 정상(연결 전에 준비가 먼저 오기도 함)
+    static long aaSppReactMs = 10000;                                 // SPP 다시 요청 뒤 순정이 움직이는지(SPP 연결 시작·상태 바뀜) 보는 시간
     // 빠른 첫 연결 시도: 폰 준비 신호 뒤 이만큼 있다가(AA 앱이 폰과 버전 확인을 마치게) 요청, 반응을 이만큼 지켜봄
     static long aaEarlyDelayMs = 300, aaEarlyWatchMs = 3000;          // 빠른 시도: 폰에 Wi-Fi 연결 요청까지 가면 보통처럼 aaWatchMs 까지 지켜봄
     static long aaMinLoopMs = 50;                                     // 신호 대기 반복의 최소 간격(줄이 몰릴 때 바인더 호출 폭주 방지)
@@ -92,6 +98,13 @@ public final class ApDaemon {
     static int aaRewakeMax = 3;
     static long aaRewakePendingMs = 60000;                            // 동글이 돌아왔는데 빠지기 전 연결이 아직 남아 있으면 이만큼 더 지켜봄
     static long replayWindowMs = 5000, replayMarginMs = 3000;         // 기록기 시작 뒤 이 시간 안에 읽은, 시작보다 3초 넘게 앞선 줄 = 버퍼의 지난 줄
+    static final String AA_LOG_SEEN_FILE = "/dev/.danpungwifi-aa-log-seen";   // 기록기가 처리한 마지막 logcat 시각(/dev 라 부팅마다 비워지고, 데몬을 다시 켜도 남음)
+    static long logSeenSaveEveryMs = 1000;                            // 그 시각을 파일에 남기는 간격(tmpfs 라 가볍다, 감시 주기마다 밀린 것도 남김)
+    static volatile String aaLogLastStamp;                            // 이 데몬의 기록기가 처리한 마지막 줄의 "MM-DD HH:MM:SS.mmm"
+    static volatile long aaLogLastWall = -1;                          // 그 줄의 벽시계 ms(더 늦은 줄일 때만 바꾼다)
+    private static final Object logSeenLock = new Object();
+    private static String logSeenSavedStamp;
+    private static long logSeenSavedAt = -1;
     private volatile boolean aaRewaking;                              // 지금 도는 AA 깨우기가 "다시 깨우기"인가
     private volatile long aaWakeBaselineSeq;                          // 다시 깨우기: 이 순서 번호 앞의 순정 "연결 시작" 줄은 지난 연결의 것
     private volatile String aaWakeResult = "대기";
@@ -110,6 +123,7 @@ public final class ApDaemon {
             else if ("on".equals(mode)) { daemon.connect(); daemon.apEnable(true); }
             else if ("off".equals(mode)) { daemon.connect(); daemon.apEnable(false); }
             else if ("aa-wake".equals(mode)) { daemon.connect(); daemon.aaWakeSequence("수동 실행", true); }
+            else if ("quiet-restore".equals(mode)) { if (!restoreQuietReceivers()) System.exit(1); }   // 패키지 삭제(remove.sh)
             else { infoEnabled = true; daemon.runDaemon(); }             // 상태 정보 줄은 데몬만 쓴다
         } catch (Throwable error) {
             log("오류로 끝남: " + error);
@@ -178,6 +192,7 @@ public final class ApDaemon {
     static int lastKnownPower = -1;                                 // 마지막으로 읽은 0·6·7·255 값(바뀌는 중·읽기 실패는 빼고)
     static synchronized boolean accOff() {
         int power = micomPowerStatus();
+        notePowerValue(power);                                      // 부팅 진단: 처음 읽은 값·시동이 켜진 때
         if (power != lastPowerValue) {
             if (infoEnabled && lastPowerValue != -2) log("전원값 " + powerName(lastPowerValue) + " → " + powerName(power));
             lastPowerValue = power;
@@ -307,9 +322,13 @@ public final class ApDaemon {
         return text.substring(at + key.length(), end < 0 ? text.length() : end).trim();
     }
     // 커널 시각(부팅 뒤, 깊은 잠 제외 — dmesg 시각과 같은 기준). 못 읽으면 -1
+    private static volatile java.lang.reflect.Method uptimeMillisMethod;  // SystemClock.uptimeMillis(한 번 찾아 둠: 부팅 진단이 줄마다 부름)
     static long kernelNowMs() {
-        try { return (Long) Class.forName("android.os.SystemClock").getMethod("uptimeMillis").invoke(null); }
-        catch (Throwable unavailable) { return -1; }
+        try {
+            java.lang.reflect.Method method = uptimeMillisMethod;
+            if (method == null) uptimeMillisMethod = method = Class.forName("android.os.SystemClock").getMethod("uptimeMillis");
+            return (Long) method.invoke(null);
+        } catch (Throwable unavailable) { return -1; }
     }
     static String getprop(String key) {
         try { Class<?> props = Class.forName("android.os.SystemProperties");
@@ -595,6 +614,9 @@ public final class ApDaemon {
     // ---------------------------------------------------------------- 데몬
     void runDaemon() throws Exception {
         log("시작");
+        quietAtBoot = !readQuietRecord().isEmpty();
+        startBootDiag();
+        startBtEarly();
         // 부팅 완료 직후 바로 시작한다(고정 대기 없이 짧게 확인하며 기다림)
         boolean bootLogged = false;
         while (!"1".equals(getprop("sys.boot_completed"))) {
@@ -624,6 +646,7 @@ public final class ApDaemon {
         while (!(ourWlan() && halReady())) {
             if (!waitLogged) { log("동글 wlan0 과 순정 HAL 준비를 기다림"); waitLogged = true; putInfo("state-hotspot", "동글과 순정 Wi-Fi 준비를 기다리는 중"); }
             if (stopRequested()) return;
+            syncQuietReceivers();
             if (!halGated && now() - gateCheckedAt >= 10000) { halGated = isGated(); gateCheckedAt = now(); }   // md5 는 10초에 한 번만
             sleep(500);
             if (dongleWaited && dongleSeenAt < 0 && ourWlan()) { dongleSeenAt = now(); stateWhenDongleSeen = apState(); }
@@ -635,7 +658,7 @@ public final class ApDaemon {
         log("시동 상태: " + (accStopped ? "꺼짐" : "켜짐") + " (" + accSource + ")");
         while (accOff()) {                                             // 시동이 꺼진 채 켜진 경우(원격 등)는 켜질 때까지 기다림
             if (!accLogged) { log("시동 꺼짐 — 시동이 켜지면 핫스팟을 켬"); accLogged = true; putInfo("state-hotspot", "시동 꺼짐 — 시동이 켜지면 켭니다"); }
-            if (stopRequested()) return; sleep(500);
+            if (stopRequested()) return; syncQuietReceivers(); sleep(500);
         }
         stationOff();
         ensureWpa2();
@@ -655,12 +678,15 @@ public final class ApDaemon {
             try { tick(); } catch (Throwable unexpected) { log("감시 중 오류(계속): " + unexpected); sleep(5000); }
             writeSnapshot();
         }
+        saveLogSeen(true);
         log("패키지 삭제 진행 — 끝냄");
     }
 
     // 감시 한 바퀴
     void tick() {
         int state;
+        syncQuietReceivers();                                           // "덜 급한 앱 쉬게 하기" 설정이 바뀌었으면 바로 적용(효과는 다음 부팅부터)
+        saveLogSeen(false);                                             // 기록기 줄이 뜸해도 마지막 처리 시각을 5초 안에 /dev 에 남김
         {
             long time = now();
             state = apState();
@@ -681,7 +707,7 @@ public final class ApDaemon {
                 if (accNow) {
                     log("시동 꺼짐(" + accSource + ") — 핫스팟 끔(시동이 켜지면 바로 다시 켬)"); accOffHandledAt = -1; network(false);
                     putInfo("state-hotspot", "시동 꺼짐 — 꺼 둠"); putInfo("state-aa", "시동 꺼짐");
-                    AaLogWatcher logWatcher = aaWatcher; if (logWatcher != null) logWatcher.stopSoon(30000);
+                    AaLogWatcher logWatcher = aaWatcher; if (logWatcher != null) logWatcher.stopSoon(aaLogAfterOffMs);
                 } else {
                     wakeAt = time; aaWakeCycleDone = false; linkDrops = 0; aaRewakeCount = 0; linkDumps = 0;
                     log("시동 켜짐(" + accSource + ") — 핫스팟을 바로 켬");
@@ -789,6 +815,134 @@ public final class ApDaemon {
         return false;
     }
 
+    // ---------------------------------------------------------------- 블루투스 먼저 깨우기(실험, 기본 꺼짐)
+    // 순정 블루투스 앱들은 BOOT_COMPLETED 를 앱 수십 개와 한 줄로 서서 차례로 받는다(실차 12-29 부팅: 19.9초에 줄에 들어가 27.8초에 돌기 시작,
+    // 블루투스 설정 앱은 31.4초). 이 설정을 켜면 블루투스가 켜지자마자 그 앱들에만 같은 알림을 앞줄(foreground 줄)로 따로 보낸다.
+    //   - 순정 파일은 바꾸지 않는다. 순정 줄은 그대로 돌아 앱들은 제 차례에 같은 알림을 한 번 더 받는다
+    //   - 받을 앱의 수신부 이름은 패키지 서비스에 물어서 정한다(차·버전마다 다를 수 있음)
+    //   - 블루투스가 켜지기 전이나 시동이 꺼진 동안에는 보내지 않는다. 부팅마다 한 번만, 늦으면(순정이 이미 했을 때) 하지 않는다
+    //   - 새 프로세스(am 명령)를 띄우지 않고 바인더로 바로 보낸다 — 부팅 직후 부담을 늘리지 않게
+    static final String BOOT_COMPLETED_ACTION = "android.intent.action.BOOT_COMPLETED";
+    static final String BT_SETTINGS_PACKAGE = "com.android.btsettings";
+    static final String[] BT_BOOT_PACKAGES = { "com.android.bluetooth", BT_SETTINGS_PACKAGE };
+    static final String BT_SETTINGS_RECEIVER = "com.android.settings2.bluetooth.BluetoothService$ServiceStarter";   // 물어보지 못할 때 쓰는 이름(실차 로그)
+    static final String BT_EARLY_MARK = "/dev/.danpungwifi-bt-early";  // 이번 부팅에 이미 함(/dev 는 부팅마다 비워짐)
+    static final int INTENT_FLAG_FOREGROUND = 0x10000000;             // Intent.FLAG_RECEIVER_FOREGROUND
+    static final int APP_OP_NONE = -1, USER_OWNER = 0;
+    static long btEarlyStartLimitMs = 40000;                          // 데몬이 부팅 뒤 이보다 늦게 켜졌으면 하지 않음
+    static long btEarlyGiveUpMs = 45000;                              // 부팅 뒤 이때까지 조건(블루투스·시동 켜짐)이 안 되면 그만둠
+    static long btEarlyPollMs = 300;
+    static long firstPhoneMomentLimitMs = 180000;                     // 첫 폰 시각을 적는 한도(그 뒤에 온 것은 부팅 속도와 무관)
+    static volatile String btEarlyResult = "끔";                      // 이번 부팅의 결과(로그·부팅 진단 머리)
+    static volatile long btEarlySentAt = -1;                          // 보낸 때(부팅 뒤 ms, 안 보냈으면 -1)
+    static volatile boolean startedDuringBoot;                        // 데몬이 부팅 중에 켜졌는가(설치 직후·다시 켜짐은 부팅 속도 비교에서 뺌)
+
+    static void startBtEarly() {
+        try {
+            long bootElapsedMs = kernelNowMs();
+            startedDuringBoot = bootElapsedMs >= 0 && bootElapsedMs < btEarlyStartLimitMs;
+            if (!settingOn("bt-early")) return;
+            File mark = new File(root + BT_EARLY_MARK);
+            if (!startedDuringBoot || mark.exists()) { btEarlyResult = "하지 않음(데몬이 부팅 중에 처음 켜진 것이 아님)"; return; }
+            btEarlyResult = "블루투스가 켜지기를 기다리는 중";
+            Thread wake = new Thread("bt-early") { public void run() {
+                try { btEarlyResult = wakeBluetoothApps(); }
+                catch (Throwable failed) { btEarlyResult = "실패(" + rootCause(failed) + ")"; }
+                log("블루투스 먼저 깨우기: " + btEarlyResult);
+            } };
+            wake.setDaemon(true);
+            wake.start();
+        } catch (Throwable failed) { log("블루투스 먼저 깨우기: 시작하지 못함 — " + rootCause(failed)); }
+    }
+    // 조건이 될 때까지 기다렸다가 보낸다. 돌려주는 글은 결과(로그용)
+    static String wakeBluetoothApps() throws Exception {
+        SystemInterface bluetoothManager = null;
+        String waitingFor = "부팅이 끝나기";
+        while (true) {
+            if (stopRequested()) return "그만둠(패키지 삭제)";
+            if (kernelNowMs() >= btEarlyGiveUpMs) return "하지 않음(부팅 뒤 " + (btEarlyGiveUpMs / 1000) + "초까지 " + waitingFor + "를 기다리다 그만둠)";
+            if ("1".equals(getprop("sys.boot_completed"))) {
+                int power = micomPowerStatus();
+                if (power != POWER_ON && power >= 0) waitingFor = "시동이 켜지기";
+                else {
+                    if (bluetoothManager == null) bluetoothManager = SystemInterface.get("bluetooth_manager", "android.bluetooth.IBluetoothManager");
+                    waitingFor = "블루투스가 켜지기";
+                    if (bluetoothManager != null && bluetoothManager.flag("isEnabled") == 1) break;
+                }
+            }
+            sleep(btEarlyPollMs);
+        }
+        long bluetoothOnAt = kernelNowMs();
+        if (processRunning(BT_SETTINGS_PACKAGE)) return "하지 않음(부팅 뒤 " + bootSeconds(bluetoothOnAt) + "초에 블루투스가 켜졌을 때 순정이 이미 블루투스 설정 앱을 띄움)";
+        List<String[]> receivers = bluetoothBootReceivers();
+        new FileOutputStream(root + BT_EARLY_MARK).close();           // 보내기 전에 표시(중간에 죽어도 두 번 보내지 않게)
+        btEarlySentAt = kernelNowMs();
+        StringBuilder sent = new StringBuilder();
+        for (String[] receiver : receivers) {
+            if (sent.length() > 0) sent.append(", ");
+            sent.append(receiver[0]).append('/').append(receiver[1].substring(receiver[1].lastIndexOf('.') + 1)).append(receiver[2]);
+            try { sendBootCompletedTo(receiver[0], receiver[1]); }
+            catch (Throwable failed) { sent.append(" 보내기 실패: ").append(rootCause(failed)); }   // 하나가 안 돼도 나머지는 보냄
+        }
+        return "부팅 뒤 " + bootSeconds(bluetoothOnAt) + "초(블루투스 켜진 것을 봄)에 부팅 알림을 먼저 보냄 — " + sent;
+    }
+    // BOOT_COMPLETED 를 받는 블루투스 앱의 수신부: { 패키지, 클래스, 순정 줄에서의 차례 }. 못 물어보거나 없으면 알려진 이름 하나
+    static List<String[]> bluetoothBootReceivers() {
+        List<String[]> receivers = new ArrayList<String[]>();
+        try {
+            Class<?> intentClass = Class.forName("android.content.Intent");
+            Object bootIntent = intentClass.getConstructor(String.class).newInstance(BOOT_COMPLETED_ACTION);
+            SystemInterface packageManager = SystemInterface.get("package", "android.content.pm.IPackageManager");
+            if (packageManager == null) throw new IllegalStateException("패키지 서비스 없음");
+            List<?> resolved = (List<?>) packageManager.call("queryIntentReceivers",
+                    new Class<?>[] { intentClass, String.class, int.class, int.class }, bootIntent, null, 0, USER_OWNER);
+            for (int index = 0; index < resolved.size(); index++) {
+                Object activityInfo = resolved.get(index).getClass().getField("activityInfo").get(resolved.get(index));
+                String packageName = (String) activityInfo.getClass().getField("packageName").get(activityInfo);
+                String className = (String) activityInfo.getClass().getField("name").get(activityInfo);
+                for (String wanted : BT_BOOT_PACKAGES)
+                    if (wanted.equals(packageName)) receivers.add(new String[] { packageName, className, "(순정 줄 " + resolved.size() + "개 중 " + (index + 1) + "번째)" });
+            }
+        } catch (Throwable unavailable) { log("블루투스 먼저 깨우기: 수신부를 물어보지 못함(" + rootCause(unavailable) + ") — 알려진 이름으로 보냄"); }
+        if (receivers.isEmpty()) receivers.add(new String[] { BT_SETTINGS_PACKAGE, BT_SETTINGS_RECEIVER, "(알려진 이름)" });
+        return receivers;
+    }
+    // 수신부 하나에만 BOOT_COMPLETED 를 앞줄로 보낸다(안드로이드 4.4 IActivityManager.broadcastIntent, am broadcast 가 부르는 것과 같음)
+    static void sendBootCompletedTo(String packageName, String className) throws Exception {
+        Class<?> intentClass = Class.forName("android.content.Intent");
+        Object intent = intentClass.getConstructor(String.class).newInstance(BOOT_COMPLETED_ACTION);
+        intentClass.getMethod("setClassName", String.class, String.class).invoke(intent, packageName, className);
+        intentClass.getMethod("addFlags", int.class).invoke(intent, INTENT_FLAG_FOREGROUND);
+        intentClass.getMethod("putExtra", String.class, int.class).invoke(intent, "android.intent.extra.user_handle", USER_OWNER);   // 순정이 붙이는 값과 같게
+        Object activityManager = Class.forName("android.app.ActivityManagerNative").getMethod("getDefault").invoke(null);
+        for (Method method : Class.forName("android.app.IActivityManager").getMethods()) {
+            if (!method.getName().equals("broadcastIntent") || method.getParameterTypes().length != 12) continue;
+            // caller, intent, resolvedType, resultTo, resultCode, resultData, resultExtras, requiredPermission, appOp, ordered, sticky, userId
+            Object result = method.invoke(activityManager, null, intent, null, null, 0, null, null, null, APP_OP_NONE, false, false, USER_OWNER);
+            if (result instanceof Integer && (Integer) result != 0) throw new IllegalStateException("broadcastIntent 결과 " + result);
+            return;
+        }
+        throw new NoSuchMethodException("broadcastIntent(12)");
+    }
+    static String bootSeconds(long elapsedMs) { return String.format(java.util.Locale.US, "%.1f", elapsedMs / 1000.0); }
+
+    // 부팅 뒤 폰이 처음 붙은 시각을 한 줄씩 남긴다(먼저 깨우기를 켠 부팅과 끈 부팅을 비교하는 기준 — 부팅 진단이 꺼져 있어도 남음)
+    static final int FIRST_AA_READY = 0, FIRST_BT_CONNECT = 1;
+    static final boolean[] firstPhoneMomentLogged = new boolean[2];
+    static void logFirstPhoneMoment(int moment) {
+        if (!infoEnabled || !startedDuringBoot) return;               // 데몬이 부팅 중에 켜졌을 때만
+        synchronized (firstPhoneMomentLogged) {
+            if (firstPhoneMomentLogged[moment]) return;
+            firstPhoneMomentLogged[moment] = true;
+        }
+        long bootElapsedMs = kernelNowMs();
+        if (bootElapsedMs < 0 || bootElapsedMs >= firstPhoneMomentLimitMs) return;
+        log("부팅 뒤 " + (moment == FIRST_AA_READY ? "첫 AA 준비 신호 " : "첫 폰 블루투스 연결 완료 ") + bootSeconds(bootElapsedMs) + "초"
+            + (ignitionOnAt >= 0 ? "(시동 켜진 것을 본 때 " + bootSeconds(ignitionOnAt) + "초)" : "") + " — 블루투스 먼저 깨우기: "
+            + (btEarlySentAt >= 0 ? bootSeconds(btEarlySentAt) + "초에 보냄" : settingOn("bt-early") ? "켬, 보내지 않음" : "끔")
+            + ", 덜 급한 앱 쉬게 하기: " + (quietAtBoot ? "적용" : "끔"));
+    }
+
     // ---------------------------------------------------------------- AA 깨우기 (순정 프로젝션 서비스에 AA 연결 부탁)
     static final String PP_SERVICE = "phoneprojection", PP_INTERFACE = "android.phoneprojection.IPPManager";
     static final String MODE_SERVICE = "com.hkmc.micom.mode", MODE_INTERFACE = "com.hkmc.mode.IModeManager";
@@ -796,13 +950,15 @@ public final class ApDaemon {
     static final String PP_DATABASE = "/data/data/com.daudio.app.phoneprojection/databases/WirelessPhoneProjection.db";
     // ---------------------------------------------------------------- NEMESIS 패키지 설정(1.18.0~)
     // Manager 의 패키지 페이지에 보이는 설정. 값은 NEMESIS 가 아래 파일에 "키=값" 줄로 쓰고(이름 바꾸기로 통째 교체) 누구나 읽을 수 있다.
-    // 1.18 미만이면 파일이 없어 모두 기본값(켬)으로 동작한다. 데몬은 2초마다 다시 읽어 바뀐 값을 바로 쓴다.
+    // 1.18 미만이면 파일이 없어 모두 기본값(BEHAVIOR_SETTINGS 의 세 번째 값)으로 동작한다. 데몬은 2초마다 다시 읽어 바뀐 값을 바로 쓴다.
     static final String PACKAGE_ID = "Danpung-Only-WiFidriver";
     static final String SETTINGS_FILE = "/data/nemesis/settings/" + PACKAGE_ID;
     static final String[][] BEHAVIOR_SETTINGS = {                     // 켜기/끄기 설정: 키, 로그에 쓰는 이름, 기본값
         { "aa-wake", "안드로이드 오토 자동 연결 보조", "1" }, { "auto-repair", "핫스팟 자동 복구", "1" },
         { "link-log", "안드로이드 오토 끊김 원인 기록", "1" }, { "keep-hotspot", "시동을 꺼도 핫스팟 유지", "0" },
-        { "fast-first", "빠른 첫 연결 시도(실험)", "1" } };
+        { "fast-first", "빠른 첫 연결 시도(실험)", "1" }, { "bt-early", "블루투스 먼저 깨우기(실험)", "0" },
+        { "quiet-apps", "덜 급한 앱 쉬게 하기(실험)", "0" },
+        { "boot-diag", "부팅 진단 기록", "0" } };
     static long settingsEveryMs = 2000;
     static final Object settingsLock = new Object();
     static Map<String, String> settingValues = new HashMap<String, String>();
@@ -837,8 +993,17 @@ public final class ApDaemon {
             else if (!before.containsKey(behavior[0]) && after.containsKey(behavior[0]) && !isValue.equals(behavior[2])) log("설정: " + behavior[1] + " " + (isOn ? "켬" : "끔"));
         }
     }
-    // 켜기/끄기 설정(기본 켬). 값 파일이 없거나 키가 없으면 켬
-    static boolean settingOn(String key) { return !"0".equals(settingValue(key, "1")); }
+    // 켜기/끄기 설정. 값 파일이 없거나 키가 없으면 BEHAVIOR_SETTINGS 의 기본값(목록에 없는 키는 켬).
+    // 기본 켬인 키는 "0" 일 때만 끔, 기본 꺼짐인 키는 "1" 일 때만 켬(빈 값·이상한 값은 기본값으로 — 상태 표시와 같게)
+    static boolean settingOn(String key) {
+        String fallback = behaviorDefault(key);
+        String value = settingValue(key, fallback);
+        return "0".equals(fallback) ? "1".equals(value) : !"0".equals(value);
+    }
+    static String behaviorDefault(String key) {
+        for (String[] behavior : BEHAVIOR_SETTINGS) if (behavior[0].equals(key)) return behavior[2];
+        return "1";
+    }
     // 설정 값. 값 파일이 없거나 키가 없으면 fallback
     static String settingValue(String key, String fallback) {
         refreshSettings();
@@ -1041,6 +1206,7 @@ public final class ApDaemon {
     static final java.util.regex.Pattern BT_NAME_DEVICE = java.util.regex.Pattern.compile("device: .{1,60}? status:");
     static final java.util.regex.Pattern BT_NAME_BRACKET = java.util.regex.Pattern.compile("requestWLDeviceReadyStatusUpdate \\[[^\\]]{1,60}\\]");
     static long aaLogMaxMs = 300000, aaLogKeepMs = 180000, linkBudgetWindowMs = 1800000;
+    static long aaLogAfterOffMs = 30000;                             // 시동이 꺼진 뒤 기록기를 더 두는 시간(끊기는 과정까지 남김)
     static int aaLogMaxLines = 400, linkBudgetLines = 150, linkPriorityLines = 160;   // 끊김 한 번에 원인 줄 11줄쯤 → 30분에 14번쯤까지
 
     static final class AaLogWatcher extends Thread {
@@ -1049,11 +1215,18 @@ public final class ApDaemon {
         // 읽은 순서 번호(시작할 때 버퍼의 지난 줄부터 시간 순으로 읽음)로 사건의 앞뒤를 본다
         volatile long seq, btConnectedSeq, readySentSeq, ppRunningSeq, startRequestSeq, notReadySeq, stockConnectSeq, successSeq;
         volatile long ppRunningAt = -1, readySentAt = -1;  // 그 줄을 읽은 때
+        // SPP 다시 요청 판단용: 버퍼에서 다시 읽은 지난 줄이 아니라 지금 찍힌 블루투스 연결 줄(데몬 시계·순서 번호·줄 시각),
+        // "준비 1" 의 줄 시각(지난 줄 포함)과 지금 찍힌 것의 데몬 시계
+        volatile long btLiveAt = -1, btLiveSeq, btLiveWall = -1, readySentWall = -1, readyLiveAt = -1;
+        volatile boolean btcmBusy;                          // 순정 블루투스 연결 관리(BTCM)가 바쁨(onBTCMBusyStatusChanged isBusy = true)
+        volatile long btcmBusySince = -1;                   // 바빠진 때(데몬 시계, 지금 찍힌 줄만)
+        volatile long sppActivitySeq;                       // 순정이 SPP 연결을 시작했거나 SPP 상태가 바뀐 마지막 줄의 순서 번호
         volatile long sessionDropAt = -1;                   // 순정이 무선 AA 세션이 끊겼다고 적은 때(10초 안에 이어진 줄은 한 번으로)
         private long sessionLineAt = -1;                    // 마지막 끊김 줄을 읽은 때(묶음은 마지막 줄 기준으로 이어 감)
         volatile long eventSeq;                             // AA 깨우기에 쓰는 사건(준비·시작·연결 결과·블루투스)이 생길 때만 오르는 번호
         final Object eventLock = new Object();
         final long startedWall = System.currentTimeMillis(), startedMono = now();   // 기록기 시작(벽시계·데몬 시계)
+        final long seenUntilWall = logSeenWall();           // 같은 부팅에서 앞 기록기(데몬을 다시 켠 경우 포함)가 이미 처리한 마지막 줄 시각, 없으면 -1
         // 사건 번호가 seenSeq 에서 바뀌었거나 timeoutMs 가 지나면 돌아온다(AA 깨우기가 신호에 바로 반응하게)
         void awaitChange(long seenSeq, long timeoutMs) {
             if (timeoutMs <= 0) return;
@@ -1075,6 +1248,7 @@ public final class ApDaemon {
             String lastBody = "", lastMessage = "";
             boolean budgetNoticed = false, priorityNoticed = false, phaseNoticed = false;
             boolean replayEnded = false;                    // 시작 때 버퍼에서 다시 읽는 지난 줄이 끝났나
+            boolean seenPassed = seenUntilWall < 0;         // 앞 기록기가 본 마지막 줄을 지났나(버퍼는 시각 순)
             boolean wasLinkOnly = linkOnly;
             boolean lastWritten = false;                    // 바로 앞의 다른 줄을 실제로 적었는가(안 적은 줄의 반복은 세지 않음)
             try {
@@ -1102,13 +1276,21 @@ public final class ApDaemon {
                     if (!phaseKey && !linkKey) continue;
                     seq++;
                     boolean replay = false;                     // 앞 기록기가 이미 봤거나, 기록기가 없던 동안 찍힌 버퍼의 지난 줄
-                    if (!replayEnded) {
-                        long written = logLineWallTime(line);
-                        if (now() - startedMono >= replayWindowMs || (written >= 0 && written >= startedWall - replayMarginMs)) replayEnded = true;
-                        else replay = written >= 0;
+                    boolean seenBefore = false;                 // 앞 기록기가 이미 처리한 줄(적었든 걸렀든) — 다시 적지 않는다
+                    long lineWall = logLineWallTime(line);      // 줄의 logcat 시각(벽시계 ms, 형식이 다르면 -1)
+                    if (!seenPassed && lineWall >= 0) {         // 버퍼를 다시 읽는 데 오래 걸려도: 시작 전에 찍혔고 앞 기록기가 본 줄이면 건너뜀
+                        if (lineWall <= seenUntilWall && lineWall < startedWall) { replay = true; seenBefore = true; }
+                        else seenPassed = true;
                     }
-                    if (noteEvent(line, replay)) synchronized (eventLock) { eventSeq++; eventLock.notifyAll(); }
+                    if (!replayEnded && !seenBefore) {
+                        if (now() - startedMono >= replayWindowMs) replayEnded = true;
+                        else if (lineWall >= 0 && lineWall < startedWall - replayMarginMs) replay = true;
+                        else if (lineWall >= 0) replayEnded = true;
+                    }
+                    rememberLogSeen(line, lineWall);
+                    if (noteEvent(line, replay)) synchronized (eventLock) { eventSeq++; eventLock.notifyAll(); }   // 지난 줄도 신호 판단에는 쓴다(부팅 때 놓친 준비 신호)
                     boolean causeLine = linkKey && containsAny(line, LINK_LOG_PRIORITY);   // 끊김 원인·다시 붙는 줄은 연결 단계에도 적는다
+                    if (seenBefore) continue;                   // 시동을 다시 켜거나 데몬을 다시 켠 뒤 같은 줄을 또 적지 않음
                     if (onlyLink && replay) continue;           // 끊김 원인 단계에서 다시 켠 기록기: 지난 줄은 다시 적지 않음
                     if (onlyLink ? !linkKey : !(phaseKey || causeLine)) continue;
                     boolean priority = onlyLink && causeLine;
@@ -1153,23 +1335,34 @@ public final class ApDaemon {
                     log("[AA 기록] " + message);
                 }
             } catch (Throwable unavailable) {
-                log("AA 기록: logcat 을 읽지 못함 — " + rootCause(unavailable));
+                if (now() < stopAt) log("AA 기록: logcat 을 읽지 못함 — " + rootCause(unavailable));   // 끝낼 때 logcat 을 죽여 생긴 읽기 오류는 정상
             } finally {
                 if (repeats > 0) log("[AA 기록] (앞 줄 " + repeats + "번 더)");
+                saveLogSeen(true);
                 running = false;
                 if (process != null) process.destroy();
             }
         }
         // AA 깨우기·끊김 확인에 쓰는 사건이면 true. replay: 기록기를 다시 켤 때 버퍼에서 다시 읽은 지난 줄
         private boolean noteEvent(String line, boolean replay) {
+            if (line.indexOf("onBTCMBusyStatusChanged") >= 0) {   // 사건으로 세지 않고 상태만(줄이 수십 번 반복됨)
+                boolean busy = line.indexOf("isBusy = true") >= 0;
+                if (busy && (!btcmBusy || btcmBusySince < 0)) btcmBusySince = replay ? -1 : now();
+                btcmBusy = busy;
+                return false;
+            }
+            if (line.indexOf("START_SPP_CONNECT_FOR_CONNECTIVITY") >= 0 || line.indexOf("onSppConnect") >= 0 || line.indexOf("onBTCMSppStatusChanged") >= 0) sppActivitySeq = seq;
             if (line.indexOf("Bluetooth Connection is successed to") >= 0) {
                 java.util.regex.Matcher prefix = BT_PREFIX.matcher(line.substring(line.indexOf("successed to")));
                 btConnectedPrefix = prefix.find() ? prefix.group(1).toUpperCase() : "?";
                 btConnectedAt = now(); btConnectedSeq = seq;
+                if (!replay) { btLiveAt = btConnectedAt; btLiveSeq = seq; btLiveWall = logLineWallTime(line); logFirstPhoneMoment(FIRST_BT_CONNECT); }
             } else if (line.indexOf("Bluetooth is disconnected") >= 0 && line.indexOf("AUDIO_ONLY") < 0) {
                 btConnectedPrefix = "";                     // 음악(A2DP)만 끊긴 것은 폰이 떠난 게 아님(AA 가 소리를 가져감)
             } else if (line.indexOf("send requestWLDeviceReadyStatusUpdate") >= 0 && (line.trim().endsWith(" 1") || line.trim().endsWith("(1)"))) {
                 readySentAt = now(); readySentSeq = seq;     // AA 앱(GPM)이 폰 프로젝션에 "준비 1" 보냄(시각을 먼저: 번호를 본 쪽이 새 시각을 읽게)
+                readySentWall = logLineWallTime(line);
+                if (!replay) { readyLiveAt = readySentAt; logFirstPhoneMoment(FIRST_AA_READY); }
             } else if (line.indexOf("PP Service is Running") >= 0) {
                 ppRunningAt = now(); ppRunningSeq = seq;
             } else if (line.indexOf("Sent start request") >= 0) {
@@ -1189,6 +1382,707 @@ public final class ApDaemon {
             return true;
         }
     }
+    // 기록기가 처리한 줄의 시각을 기억하고, 1초에 한 번 /dev 파일에 남긴다(데몬을 다시 켜도 같은 부팅이면 이어 씀).
+    // 데몬만 남긴다 — 수동 실행(aa-wake)의 기록기가 본 줄은 ap.log 에 없으므로 데몬이 건너뛰면 안 된다
+    static void rememberLogSeen(String line, long lineWall) {
+        if (!infoEnabled || lineWall < 0 || lineWall < aaLogLastWall) return;   // 버퍼를 다시 읽는 동안의 앞선 줄로 기억을 되돌리지 않음
+        if (lineWall > System.currentTimeMillis() + 2000) return;               // 미래 시각(1월 1일 아침의 시계 맞추기 전 줄 등)은 기억하지 않음
+        aaLogLastWall = lineWall;
+        aaLogLastStamp = line.substring(0, 18);
+        saveLogSeen(false);
+    }
+    static void saveLogSeen(boolean force) {
+        if (!infoEnabled) return;
+        synchronized (logSeenLock) {
+            String stamp = aaLogLastStamp;
+            if (stamp == null || stamp.equals(logSeenSavedStamp)) return;
+            long time = now();
+            if (!force && logSeenSavedAt >= 0 && time - logSeenSavedAt < logSeenSaveEveryMs) return;
+            logSeenSavedAt = time;
+            try {
+                File temporary = new File(root + AA_LOG_SEEN_FILE + ".tmp");
+                FileOutputStream output = new FileOutputStream(temporary);
+                try { output.write((stamp + "\n").getBytes("UTF-8")); } finally { output.close(); }
+                if (temporary.renameTo(new File(root + AA_LOG_SEEN_FILE))) logSeenSavedStamp = stamp;
+                else temporary.delete();
+            } catch (Throwable ignored) { }
+        }
+    }
+    // 같은 부팅에서 이미 처리한 마지막 줄 시각(이 데몬의 기억과 /dev 파일 중 늦은 쪽). 둘 다 지금 기준으로 계산해 줄 시각과 견준다
+    static long logSeenWall() {
+        String memory = aaLogLastStamp;
+        long fromMemory = memory == null ? -1 : logLineWallTime(memory);
+        long seenWall = Math.max(fromMemory, logLineWallTime(readFirstLine(AA_LOG_SEEN_FILE)));
+        return Math.min(seenWall, System.currentTimeMillis());            // 미래로 남은 값이 새 줄을 가리지 않게
+    }
+    // ---------------------------------------------------------------- 덜 급한 앱 쉬게 하기(실험, 기본 꺼짐)
+    // 순정 설정 앱 5개는 부팅 때마다 설정 화면의 "검색" 목록을 만들려고 뜬다(실차 12-29 부팅: 32.8~43.0초 — 폰 블루투스가 붙는 때와 겹침).
+    // 켜면 그 앱들의 검색 수신부(SearchReceiver)만 꺼 둔다(pm disable 과 같은 순정 기능). 앱과 설정 화면은 그대로 열리고, 검색 결과만 비거나 예전 것일 수 있다.
+    //   - 값은 순정 패키지 서비스가 저장하므로 다음 부팅부터 효과가 있고, 부팅 때마다 할 일이 없다
+    //   - 우리가 끈 것만 QUIET_FILE 에 적고, 설정을 끄거나 패키지를 지우면 적힌 것만 처음 상태(DEFAULT)로 되돌린다.
+    //     원래 꺼져 있던 것은 적지도 건드리지도 않는다. 적은 다음에 끈다(중간에 꺼져도 되돌릴 수 있게)
+    static final String QUIET_FILE = AA_WAKE_DIR + "/quiet-receivers";   // 한 줄에 "패키지/클래스"
+    static final String[] QUIET_RECEIVERS = {                         // 실차 로그에서 확인한 이름
+        "com.android.settingscommon/com.android.settingscommon.receivers.SearchReceiver",
+        "com.android.settings/com.android.settings.receivers.SearchReceiver",
+        "com.android.soundsettings/com.android.soundsettings.receivers.SearchReceiver",
+        "com.android.buttonsettings/com.android.buttonsettings.receivers.SearchReceiver",
+        "com.android.generalsettings/com.android.generalsettings.receivers.SearchReceiver" };
+    static final int COMPONENT_DEFAULT = 0, COMPONENT_DISABLED = 2, COMPONENT_DISABLED_USER = 3, COMPONENT_DISABLED_UNTIL_USED = 4, DONT_KILL_APP = 1, GET_DISABLED_COMPONENTS = 0x200;
+    static final int QUIET_UNKNOWN = -1, QUIET_OFF = 0, QUIET_ON = 1, QUIET_TRIES_MAX = 5;
+    static int quietState = QUIET_UNKNOWN, quietTries;                // 마지막으로 맞춘 상태, 이어서 실패한 횟수(데몬 본 스레드만 씀)
+    static long quietTriedAt = -1, quietRetryMs = 10000;
+    static volatile boolean quietAtBoot;                              // 이번 부팅이 시작될 때 이미 쉬고 있었는가(부팅 시각 비교용)
+
+    // 설정과 실제 상태를 맞춘다. 맞춰져 있으면 설정 값만 비교하고 끝(자주 불러도 됨)
+    static void syncQuietReceivers() {
+        int wanted = settingOn("quiet-apps") ? QUIET_ON : QUIET_OFF;
+        if (wanted == quietState) { quietTries = 0; return; }
+        if (wanted == QUIET_OFF && !settingsPresent()) return;        // 값 파일이 잠깐 없는 것(업데이트 중 등)을 "끔"으로 보고 되돌리지 않음
+        if (quietTries >= QUIET_TRIES_MAX || (quietTries > 0 && now() - quietTriedAt < quietRetryMs)) return;
+        quietTriedAt = now();
+        boolean done;
+        try { done = wanted == QUIET_ON ? disableQuietReceivers() : restoreQuietReceivers(); }
+        catch (Throwable failed) { log("덜 급한 앱 쉬게 하기: 실패 — " + rootCause(failed)); done = false; }
+        if (done) { quietState = wanted; quietTries = 0; } else quietTries++;
+    }
+    static boolean disableQuietReceivers() throws Exception {
+        SystemInterface packageManager = SystemInterface.get("package", "android.content.pm.IPackageManager");
+        if (packageManager == null) throw new IllegalStateException("패키지 서비스 없음");
+        List<String> recorded = readQuietRecord(), toDisable = new ArrayList<String>();
+        int alreadyOurs = 0, notOurs = 0, missing = 0;
+        for (String receiver : QUIET_RECEIVERS) {
+            if (!receiverExists(packageManager, receiver)) { missing++; continue; }
+            int state = receiverState(packageManager, receiver);
+            if (state != COMPONENT_DISABLED && state != COMPONENT_DISABLED_USER && state != COMPONENT_DISABLED_UNTIL_USED) toDisable.add(receiver);
+            else if (state == COMPONENT_DISABLED && recorded.contains(receiver)) alreadyOurs++;
+            else notOurs++;
+        }
+        for (String receiver : toDisable) if (!recorded.contains(receiver)) recorded.add(receiver);
+        if (!toDisable.isEmpty()) writeQuietRecord(recorded);
+        int failures = 0;
+        for (String receiver : toDisable) {
+            try { setReceiverState(packageManager, receiver, COMPONENT_DISABLED); }
+            catch (Throwable failed) { failures++; log("덜 급한 앱 쉬게 하기: " + receiver.substring(0, receiver.indexOf('/')) + " 실패 — " + rootCause(failed)); }
+        }
+        if (failures == 0 || failures < toDisable.size()) log("덜 급한 앱 쉬게 하기: " + (toDisable.isEmpty() ? "이미 적용됨(" + alreadyOurs + "개)" : (toDisable.size() - failures) + "개를 쉬게 함 — 다음 부팅부터 효과")
+            + (notOurs > 0 ? ", 원래 꺼져 있던 " + notOurs + "개는 그대로 둠" : "") + (missing > 0 ? ", 이 차에 없는 " + missing + "개는 건너뜀" : ""));
+        return failures == 0;
+    }
+    // 우리가 끈 것만 되돌린다. 다 되돌리면 기록을 지우고 true. 기록이 없으면 할 일 없음
+    static boolean restoreQuietReceivers() throws Exception {
+        List<String> recorded = readQuietRecord();
+        File record = new File(root + QUIET_FILE);
+        if (recorded.isEmpty()) { record.delete(); return true; }
+        SystemInterface packageManager = SystemInterface.get("package", "android.content.pm.IPackageManager");
+        if (packageManager == null) throw new IllegalStateException("패키지 서비스 없음");
+        int restored = 0, failures = 0;
+        for (String receiver : recorded) {
+            try {
+                if (!receiverExists(packageManager, receiver) || receiverState(packageManager, receiver) != COMPONENT_DISABLED) continue;
+                setReceiverState(packageManager, receiver, COMPONENT_DEFAULT);
+                restored++;
+            } catch (Throwable failed) { failures++; log("덜 급한 앱 되돌리기: " + receiver.substring(0, receiver.indexOf('/')) + " 실패 — " + rootCause(failed)); }
+        }
+        log("덜 급한 앱 되돌리기: " + restored + "개를 처음 상태로 되돌림 — 다음 부팅부터 다시 뜸");
+        if (failures == 0) record.delete();
+        return failures == 0;
+    }
+    static Object componentName(String receiver) throws Exception {
+        int slash = receiver.indexOf('/');
+        return Class.forName("android.content.ComponentName").getConstructor(String.class, String.class)
+                .newInstance(receiver.substring(0, slash), receiver.substring(slash + 1));
+    }
+    static boolean receiverExists(SystemInterface packageManager, String receiver) throws Exception {
+        return packageManager.call("getReceiverInfo", new Class<?>[] { Class.forName("android.content.ComponentName"), int.class, int.class },
+                componentName(receiver), GET_DISABLED_COMPONENTS, USER_OWNER) != null;
+    }
+    static int receiverState(SystemInterface packageManager, String receiver) throws Exception {
+        return (Integer) packageManager.call("getComponentEnabledSetting", new Class<?>[] { Class.forName("android.content.ComponentName"), int.class },
+                componentName(receiver), USER_OWNER);
+    }
+    static void setReceiverState(SystemInterface packageManager, String receiver, int state) throws Exception {
+        packageManager.call("setComponentEnabledSetting", new Class<?>[] { Class.forName("android.content.ComponentName"), int.class, int.class, int.class },
+                componentName(receiver), state, DONT_KILL_APP, USER_OWNER);
+    }
+    // 기록 읽기: 우리가 아는 수신부 이름만 받아들인다(파일이 망가져도 다른 것을 건드리지 않게)
+    static List<String> readQuietRecord() {
+        List<String> recorded = new ArrayList<String>();
+        try {
+            BufferedReader reader = new BufferedReader(new FileReader(root + QUIET_FILE), 1024);
+            try {
+                String line;
+                while ((line = reader.readLine()) != null)
+                    for (String known : QUIET_RECEIVERS) if (known.equals(line.trim()) && !recorded.contains(known)) recorded.add(known);
+            } finally { reader.close(); }
+        } catch (Exception noRecord) { }
+        return recorded;
+    }
+    static void writeQuietRecord(List<String> receivers) throws Exception {
+        File target = new File(root + QUIET_FILE), temporary = new File(root + QUIET_FILE + ".tmp");
+        target.getParentFile().mkdirs();
+        StringBuilder text = new StringBuilder();
+        for (String receiver : receivers) text.append(receiver).append('\n');
+        FileOutputStream output = new FileOutputStream(temporary);
+        try { output.write(text.toString().getBytes("UTF-8")); output.getFD().sync(); } finally { output.close(); }
+        if (!temporary.renameTo(target)) { temporary.delete(); throw new java.io.IOException("기록 파일을 쓰지 못함"); }
+    }
+
+    // ---------------------------------------------------------------- 부팅 진단
+    // 부팅 직후 순정이 블루투스·폰 프로젝션을 언제 띄우는지 보려고, 부팅 뒤 90초까지 고른 태그의 logcat 줄만 따로 남긴다.
+    // 동작은 바꾸지 않는다. USB 에 저장하는 상태 리포트에 "부팅 진단"으로 들어간다(설정 "부팅 진단 기록", 기본 꺼짐, 다음 부팅부터).
+    // 부팅 직후 부담을 줄이려고
+    //   - logcat 이 태그로 먼저 걸러 보낸다(데몬은 고른 태그 줄만 받음 — 부팅 90초 동안의 수만 줄을 데몬이 읽지 않음)
+    //   - 앱 시작·첫 화면·부팅 단계는 끝날 때 events 버퍼를 한 번만 읽는다(흘려 읽지 않음)
+    //   - 읽는 스레드와 logcat 은 가장 낮은 우선순위(nice 19)로 돌고, 줄 정리는 남길 줄만 한다
+    //   - 진단이 쓴 CPU 와 같은 동안의 헤드유닛 전체 CPU 사용률을 파일 머리에 적는다(차에서 부담을 직접 확인)
+    // 시동이 꺼진 채 깨어난 부팅(원격·문 열림 등으로 3분쯤 켜졌다 꺼짐)은 지난 진단을 덮어쓰지 않는다.
+    static final String BOOT_DIAG_FILE = AA_WAKE_DIR + "/bootdiag.txt";
+    static long bootDiagUntilMs = 90000;                              // 부팅 뒤 이 시각까지 본다
+    static long bootDiagStartLimitMs = 60000;                         // 데몬이 이보다 늦게 켜졌으면(설치 직후 등) 부팅이 아니라 하지 않는다
+    static long bootDiagEventsWaitMs = 5000;                          // events 버퍼를 한 번에 읽을 때 기다리는 한도
+    static long bootDiagEarlyMs = 30000;                              // 이보다 앞(부팅 초반) 줄은 따로 한도를 둬서 폰이 붙는 뒤 구간 자리를 남김
+    static int bootDiagMaxRows = 700, bootDiagMaxEarlyRows = 200, bootDiagMaxTagRows = 250, bootDiagMaxProcs = 150, bootDiagMaxSteps = 60;
+    static final String[] BOOT_DIAG_TAGS = {                          // logcat 이 걸러 보낼 태그(정확한 이름): 블루투스 연결 관리·SPP·폰 프로젝션·AA·핫스팟
+        "BTCMStateMachine", "BTCMService", "HfDeviceBTCMSppApi", "HfDeviceService", "BluetoothSocket", "BluetoothServerSocket", "bt-rfcomm",
+        "BluetoothManagerService", "BluetoothAdapterState", "BluetoothAdapterService", "BluetoothAdapterProperties",
+        "AAProjection", "PhoneProjection", "GalReceiver", "WifiMonitor" };   // hostapd 는 디버그 줄에 SSID 가 찍혀 빼고, 핫스팟 켜짐·폰 붙음은 WifiMonitor 로
+    static final String[] BOOT_DIAG_NOISE = {                         // 고른 태그 안의 잡음(설정 검색 색인·화면 전환 알림): 세지도 적지도 않음
+        "PhoneProjectionProvider", "WPPDBProvider", "resumed package", "resumed Activity", "paused package", "onActivityPause", "onActivityResume" };
+    static final java.util.regex.Pattern DIAG_SECRET_PATTERN =        // ssid·psk·passphrase·password 값: "=…" ":…" 꼴과 띄어 쓴 꼴(ssid "…"), wpa_passphrase 처럼 _ 뒤도
+        java.util.regex.Pattern.compile("(?i)(?<![A-Za-z])(ssid|psk|passphrase|password|passwd)(\\s*[=:]\\s*|\\s+)(\"[^\"]*\"|'[^']*'|\\S+)");
+    static final java.util.regex.Pattern DIAG_KEY_PATTERN =           // pwd·pin·key 는 "=…" ":…" 꼴만(띄어 쓴 꼴은 보통 글이라)
+        java.util.regex.Pattern.compile("(?i)(?<![A-Za-z])(pwd|pin|key)(\\s*[=:]\\s*)(\"[^\"]*\"|\\S+)");
+    static final java.util.regex.Pattern DIAG_NAME_PATTERN =          // 블루투스 기기 이름(name: 서원의 S24 Ultra / name=…): 쉼표·줄 끝까지
+        java.util.regex.Pattern.compile("(?i)(?<![A-Za-z])(name)(\\s*[=:]\\s*)([^,;\\]\\)]+)");
+    static final java.util.regex.Pattern DIAG_HEX_ADDRESS_PATTERN =   // ":" 없이 붙여 쓴 12자리 블루투스 주소(영문·숫자가 섞인 것만: 6cacc2ef4551)
+        java.util.regex.Pattern.compile("(?<![0-9A-Fa-f])(?=[0-9A-Fa-f]{0,11}[A-Fa-f])(?=[0-9A-Fa-f]{0,11}[0-9])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])");
+    static final java.util.regex.Pattern DIAG_NUMBER_PATTERN =        // 전화번호처럼 7자리 넘게 이어진 숫자(사이의 공백·- 포함)
+        java.util.regex.Pattern.compile("\\+?\\d[\\d -]{5,}\\d");
+    static final long DAY_MS = 86400000L;
+    static final int PRIORITY_LOWEST = 19;                            // android.os.Process.THREAD_PRIORITY_LOWEST(nice 19)
+    static final double CLOCK_TICKS_PER_SECOND = 100.0;               // /proc 의 utime·stime 단위(안드로이드 커널 USER_HZ)
+
+    // 시동 기록(부팅 진단 머리글·덮어쓰기 판단용): accOff() 가 전원값을 읽을 때 적는다. 부팅 뒤 ms, 모르면 -1
+    static volatile long firstPowerReadAt = -1, ignitionOnAt = -1;
+    static volatile int firstPowerValue = -1;
+    static void notePowerValue(int power) {
+        if (power < 0) return;
+        if (firstPowerReadAt < 0) { firstPowerValue = power; firstPowerReadAt = Math.max(0, kernelNowMs()); }
+        if (power == POWER_ON && ignitionOnAt < 0) ignitionOnAt = Math.max(0, kernelNowMs());
+    }
+
+    // 줄 시각(하루 안 ms)을 부팅 뒤 ms 로 바꾼다. 헤드유닛 시계는 부팅 때 01-01 18:30 으로 시작했다가 부팅 뒤 10~20초쯤 맞춰지므로,
+    // 차이(벽시계 - 부팅 뒤)가 2초 넘게 바뀌면 그 전 차이도 기억해 두고, 맞춰지기 전에 찍힌 줄(지금보다 뒤로 계산되는 줄)에 쓴다.
+    // 데몬이 시계가 맞춰진 뒤 켜졌으면 부팅 단계 줄(값이 그때의 부팅 뒤 ms)로 그 전 차이를 알아낸다(calibrate)
+    static class BootClock {
+        private long clockOffsetMs = Long.MIN_VALUE;                  // 지금 시계의 (하루 안 벽시계 ms - 부팅 뒤 ms)
+        private long earlierClockOffsetMs = Long.MIN_VALUE;           // 시계가 맞춰지기 전의 같은 차이(알 때만)
+        private long checkedAt = -1;
+        boolean needsCheck(long elapsedNow) { return checkedAt < 0 || elapsedNow - checkedAt >= 200; }
+        void observe(long wallTimeOfDayNow, long elapsedNow) {
+            checkedAt = elapsedNow;
+            long offset = dayMod(wallTimeOfDayNow - elapsedNow);
+            if (clockOffsetMs == Long.MIN_VALUE) clockOffsetMs = offset;
+            else if (circularGap(offset, clockOffsetMs) > 2000) { earlierClockOffsetMs = clockOffsetMs; clockOffsetMs = offset; }
+        }
+        void calibrate(long lineTimeOfDayMs, long elapsedAtLine) {
+            if (clockOffsetMs == Long.MIN_VALUE || earlierClockOffsetMs != Long.MIN_VALUE) return;
+            long offset = dayMod(lineTimeOfDayMs - elapsedAtLine);
+            if (circularGap(offset, clockOffsetMs) > 2000) earlierClockOffsetMs = offset;
+        }
+        long toElapsed(long lineTimeOfDayMs, long elapsedNow) {
+            if (clockOffsetMs == Long.MIN_VALUE) return -1;
+            long elapsedMs = dayMod(lineTimeOfDayMs - clockOffsetMs);
+            if (elapsedMs > elapsedNow + 2000 && earlierClockOffsetMs != Long.MIN_VALUE) elapsedMs = dayMod(lineTimeOfDayMs - earlierClockOffsetMs);
+            return elapsedMs > elapsedNow + 2000 ? -1 : elapsedMs;
+        }
+        static long circularGap(long first, long second) { return Math.min(dayMod(first - second), dayMod(second - first)); }
+        static long dayMod(long value) { return ((value % DAY_MS) + DAY_MS) % DAY_MS; }
+    }
+
+    // 데몬 시작 때 부른다. 설정이 꺼져 있으면 지난 진단을 지우고(끈 사람에게 옛 기록이 남지 않게), 부팅 직후가 아니면(설치 직후 등) 하지 않는다.
+    // 켜져 있어도 지난 진단은 지우지 않는다 — 이번 부팅이 시동이 꺼진 채 깨어난 것이면 지난 진단을 그대로 둬야 하므로(머리글의 기록 시각으로 구분)
+    static void startBootDiag() {
+        try {                                                           // 진단이 데몬을 멈추게 하지 않도록
+            if (!settingOn("boot-diag")) { new File(root + BOOT_DIAG_FILE).delete(); return; }   // 끄면 데몬이 다시 켜질 때(설정 바꿈·부팅) 바로 지움
+            long bootElapsedMs = kernelNowMs();
+            if (bootElapsedMs < 0 || bootElapsedMs >= bootDiagStartLimitMs) return;
+            Thread diag = new Thread("boot-diag") { public void run() {
+                try { new BootDiag().run(); }
+                catch (Throwable failed) { log("부팅 진단: 기록하지 못함 — " + rootCause(failed)); }
+            } };
+            diag.setDaemon(true);
+            diag.setPriority(Thread.MIN_PRIORITY);                      // 부팅 직후 핫스팟·AA 깨우기보다 뒤로(달빅에서 nice 19)
+            diag.start();
+        } catch (Throwable failed) { log("부팅 진단: 시작하지 못함 — " + rootCause(failed)); }
+    }
+
+    // ---- 부팅 진단이 쓴 CPU 재기(못 재면 -1)
+    // 지금 스레드가 쓴 CPU(ns): 안드로이드는 Debug.threadCpuTimeNanos, 시험(PC 자바)은 ThreadMXBean
+    static long currentThreadCpuNanos() {
+        try { return (Long) Class.forName("android.os.Debug").getMethod("threadCpuTimeNanos").invoke(null); }
+        catch (Throwable notAndroid) { }
+        try {
+            Object bean = Class.forName("java.lang.management.ManagementFactory").getMethod("getThreadMXBean").invoke(null);
+            return (Long) Class.forName("java.lang.management.ThreadMXBean").getMethod("getCurrentThreadCpuTime").invoke(bean);
+        } catch (Throwable unavailable) { return -1; }
+    }
+    // 자식 프로세스(logcat)의 pid: 자바 9+ 는 Process.pid(), 달빅·자바 8 은 숨은 필드 pid
+    static int childPid(Process process) {
+        try { return ((Number) Process.class.getMethod("pid").invoke(process)).intValue(); }
+        catch (Throwable notJava9) { }
+        for (Class<?> type = process.getClass(); type != null; type = type.getSuperclass()) {
+            try { java.lang.reflect.Field field = type.getDeclaredField("pid"); field.setAccessible(true); return field.getInt(process); }
+            catch (Throwable next) { }
+        }
+        return -1;
+    }
+    // 프로세스(스레드)를 가장 낮은 우선순위로(안드로이드에서만, 못 하면 그대로)
+    static void lowerPriority(int pid) {
+        if (pid <= 0) return;
+        try { Class.forName("android.os.Process").getMethod("setThreadPriority", int.class, int.class).invoke(null, pid, PRIORITY_LOWEST); }
+        catch (Throwable unavailable) { }
+    }
+    // /proc/<pid>/stat 의 utime+stime(틱). 시험 경로 접두사 없이 진짜 /proc 을 읽는다
+    static long processCpuTicks(String pid) { return statTicks(pid, 11); }
+    // 같은 파일의 cutime+cstime(이 프로세스가 거둔 끝난 자식들이 쓴 CPU, 틱)
+    static long childrenCpuTicks(String pid) { return statTicks(pid, 13); }
+    private static long statTicks(String pid, int firstIndex) {
+        String stat = rawFirstLine("/proc/" + pid + "/stat");
+        int nameEnd = stat.lastIndexOf(')');
+        if (nameEnd < 0) return -1;
+        String[] fields = stat.substring(nameEnd + 1).trim().split(" +");
+        if (fields.length < firstIndex + 2) return -1;                  // fields[0] = 상태(3번째 칸) → utime 은 14번째 칸 = fields[11], cutime 은 fields[13]
+        try { return Long.parseLong(fields[firstIndex]) + Long.parseLong(fields[firstIndex + 1]); }
+        catch (NumberFormatException unreadable) { return -1; }
+    }
+    // /proc/stat 첫 줄: { 전체 틱, 쉰 틱(idle+iowait) }, 코어 수는 cpuN 줄 수. 못 읽으면 null
+    static long[] systemCpuTicks() {
+        try {
+            BufferedReader reader = new BufferedReader(new FileReader("/proc/stat"), 2048);
+            try {
+                String first = reader.readLine();
+                if (first == null || !first.startsWith("cpu ")) return null;
+                String[] fields = first.substring(4).trim().split(" +");
+                long total = 0;
+                for (String field : fields) total += Long.parseLong(field);
+                long idle = Long.parseLong(fields[3]) + (fields.length > 4 ? Long.parseLong(fields[4]) : 0);
+                long cores = 0; String line;
+                while ((line = reader.readLine()) != null && line.startsWith("cpu")) cores++;
+                return new long[] { total, idle, cores };
+            } finally { reader.close(); }
+        } catch (Throwable unreadable) { return null; }
+    }
+    static String rawFirstLine(String path) {
+        try { BufferedReader reader = new BufferedReader(new FileReader(path), 512);
+              try { String line = reader.readLine(); return line == null ? "" : line; } finally { reader.close(); } }
+        catch (Exception unreadable) { return ""; }
+    }
+
+    static class BootDiag {
+        private final List<String> steps = new ArrayList<String>(), processes = new ArrayList<String>();
+        private final List<String> btProjectionRows = new ArrayList<String>();
+        private final Map<String, int[]> rowsPerTag = new HashMap<String, int[]>();
+        private int rows, earlyRows, droppedEarly, droppedTag, droppedTotal, droppedProcesses, noiseLines, repeats, unplacedLines, streamLines;
+        private String lastBody = "", lastRawMessage = "";              // 마지막으로 남긴 줄(정리한 글 / 태그와 원문 글)
+        private final BootClock clock = new BootClock();
+        private long startedAt, begunAt;                                // 시작한 때(부팅 뒤 ms, 데몬 시계)
+        private long elapsedCached = -1, elapsedCachedAtNano;           // 부팅 뒤 ms 를 100ms 동안 다시 씀(줄마다 부르지 않게)
+        private long firstLineElapsed = -1;                             // 버퍼에서 읽은 첫 줄(크면 버퍼가 이미 돌아 앞 줄이 없음)
+        private String endReason = "";                                  // 흘려 읽기가 끝난 까닭
+        private boolean calibratedAtStart;                              // 시작 때 events 로 시계 차이를 맞췄는가(시계가 이미 맞춰져 있던 경우)
+        // 쓴 CPU
+        private long threadCpuStartNanos = -1, threadCpuNanos = -1;     // 읽는 스레드
+        private long childCpuTicks, childCpuMissing;                    // logcat 자식들(합), 못 잰 자식 수
+        private boolean childCpuUpperBound;                             // events 읽기를 거둔 자식 CPU 로 잼(같은 동안 끝난 다른 명령 포함 — 최대치)
+        private String eventsProblem = "";                              // events 를 못 읽었으면 그 까닭
+        private long selfCpuStartTicks = -1, selfCpuTicks = -1;         // 데몬 프로세스 전체(다른 스레드 포함)
+        private long[] systemCpuStart, systemCpuEnd;
+
+        void run() throws Exception {
+            startedAt = kernelNowMs();
+            begunAt = now();
+            threadCpuStartNanos = currentThreadCpuNanos();
+            selfCpuStartTicks = processCpuTicks("self");
+            systemCpuStart = systemCpuTicks();
+            long elapsedNow = kernelNowMs();
+            if (elapsedNow >= 0) clock.observe(wallTimeOfDayMs(), elapsedNow);
+            if (!clockLooksUnset()) {                                   // 보통은 시계가 아직 01-01 18:30 이라 건너뜀(부팅 직후 프로세스 하나 덜 띄움)
+                try { readEvents(true); calibratedAtStart = true; }
+                catch (java.io.IOException failed) { eventsProblem = "시작 때 events 못 읽음(" + rootCause(failed) + ")"; }
+            }
+            readStream();
+            if (stopRequested()) return;                                // 패키지 삭제 중이면 남기지 않음
+            try { readEvents(false); }                                  // 못 읽어도 흘려 읽은 줄은 남김
+            catch (java.io.IOException failed) { eventsProblem = (eventsProblem.length() > 0 ? eventsProblem + ", " : "") + "끝날 때 events 못 읽음(" + rootCause(failed) + ")"; }
+            if (threadCpuStartNanos >= 0) { long end = currentThreadCpuNanos(); if (end >= 0) threadCpuNanos = end - threadCpuStartNanos; }
+            if (selfCpuStartTicks >= 0) { long end = processCpuTicks("self"); if (end >= 0) selfCpuTicks = end - selfCpuStartTicks; }
+            systemCpuEnd = systemCpuTicks();
+            write();
+        }
+        // 헤드유닛 시계가 아직 부팅 때 값(01-01 18:30 무렵)인가
+        private static boolean clockLooksUnset() {
+            java.util.Calendar calendar = java.util.Calendar.getInstance();
+            int minuteOfDay = calendar.get(java.util.Calendar.HOUR_OF_DAY) * 60 + calendar.get(java.util.Calendar.MINUTE);
+            return calendar.get(java.util.Calendar.MONTH) == java.util.Calendar.JANUARY && calendar.get(java.util.Calendar.DAY_OF_MONTH) == 1
+                    && minuteOfDay >= 18 * 60 + 30 && minuteOfDay <= 18 * 60 + 33;
+        }
+
+        private boolean pastBootWindow() {
+            long elapsedNow = cachedElapsedNow();
+            return (elapsedNow >= 0 && elapsedNow >= bootDiagUntilMs) || now() - begunAt >= bootDiagUntilMs;
+        }
+        // logcat 을 가장 낮은 우선순위로 띄운다
+        private static Process startLogcat(List<String> command) throws java.io.IOException {
+            Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            process.getOutputStream().close();
+            lowerPriority(childPid(process));
+            return process;
+        }
+        // 자식 logcat 이 쓴 CPU 를 더한다(끝내기 직전에 한 번만 부름 — 끝난 프로세스는 /proc 에서 사라져 못 잼)
+        private synchronized void addChildCpu(Process process, java.util.concurrent.atomic.AtomicBoolean counted) {
+            if (!counted.compareAndSet(false, true)) return;
+            int pid = childPid(process);
+            long ticks = pid > 0 ? processCpuTicks(String.valueOf(pid)) : -1;
+            if (ticks >= 0) childCpuTicks += ticks; else childCpuMissing++;
+        }
+
+        // 부팅 뒤 bootDiagUntilMs 까지 고른 태그의 logcat 을 흘려 읽는다(버퍼에 있는 부팅 처음 줄부터). 끝은 읽는 쪽이 스스로 정하고,
+        // 줄이 오지 않아 읽기가 멈춘 때만 지킴이가 logcat 을 끊는다(끊으면 스트림이 닫혀 읽기 오류가 나므로 그때는 정상 끝으로 본다)
+        private void readStream() throws Exception {
+            List<String> command = new ArrayList<String>();
+            command.add("logcat"); command.add("-v"); command.add("time");
+            for (String tag : BOOT_DIAG_TAGS) command.add(tag + ":V");
+            command.add("*:S");
+            final Process process = startLogcat(command);
+            final java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean();
+            final java.util.concurrent.atomic.AtomicBoolean cut = new java.util.concurrent.atomic.AtomicBoolean();
+            final java.util.concurrent.atomic.AtomicBoolean counted = new java.util.concurrent.atomic.AtomicBoolean();
+            Thread guard = new Thread("boot-diag-guard") { public void run() {
+                long powerCheckedAt = -1;
+                while (!finished.get() && !stopRequested()) {
+                    long elapsedNow = kernelNowMs();
+                    if ((elapsedNow >= 0 && elapsedNow >= bootDiagUntilMs + 2000) || now() - begunAt >= bootDiagUntilMs + 2000) break;
+                    if (ignitionOnAt < 0 && (powerCheckedAt < 0 || now() - powerCheckedAt >= 5000)) {   // 데몬이 동글을 기다려 시동을 안 볼 때도 켜졌던 때를 알게
+                        powerCheckedAt = now(); notePowerValue(micomPowerStatus());
+                    }
+                    ApDaemon.sleep(500);
+                }
+                if (!finished.get()) { addChildCpu(process, counted); cut.set(true); process.destroy(); }
+            } };
+            guard.setDaemon(true); guard.setPriority(Thread.MIN_PRIORITY); guard.start();
+            BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()), 8192);
+            String line = null;
+            try {
+                long stopCheckedAt = -1;
+                while ((line = reader.readLine()) != null) {
+                    if (stopCheckedAt < 0 || now() - stopCheckedAt >= 1000) {   // 삭제 표시(파일 확인)는 1초에 한 번
+                        stopCheckedAt = now();
+                        if (stopRequested()) { endReason = "패키지 삭제"; break; }
+                    }
+                    if (pastBootWindow()) { endReason = "부팅 뒤 " + (bootDiagUntilMs / 1000) + "초"; break; }
+                    streamLines++;
+                    long elapsedMs = lineElapsedMs(line);
+                    if (elapsedMs < 0) continue;
+                    if (firstLineElapsed < 0) firstLineElapsed = elapsedMs;
+                    if (elapsedMs <= bootDiagUntilMs) collectLine(line, elapsedMs);
+                }
+                if (line == null) endReason = cut.get() ? "부팅 뒤 " + (bootDiagUntilMs / 1000) + "초(줄이 오지 않아 끊음)" : "logcat 이 일찍 끝남";
+            } catch (java.io.IOException readFailed) {
+                if (!cut.get()) throw readFailed;
+                endReason = "부팅 뒤 " + (bootDiagUntilMs / 1000) + "초(지킴이가 끊음)";
+            } finally {
+                finished.set(true);
+                addChildCpu(process, counted);
+                reader.close(); process.destroy();
+            }
+        }
+
+        // events 버퍼를 한 번에 읽고 끝낸다. 부팅 단계(boot_progress_*)는 값이 그때의 부팅 뒤 ms,
+        // 앱 시작(am_proc_start)·첫 화면(am_activity_launch_time)은 줄 시각으로 자리를 정한다.
+        // calibrateOnly: 시계 차이만 맞춤(데몬이 시계가 맞춰진 뒤 켜진 경우에만 부름)
+        private void readEvents(boolean calibrateOnly) throws Exception {
+            long reapedBefore = childrenCpuTicks("self");               // -d 는 다 읽으면 곧 끝나 /proc 에서 사라지므로, 거둔 자식 CPU 의 늘어난 만큼으로 잼
+            final Process process = startLogcat(java.util.Arrays.asList("logcat", "-d", "-b", "events", "-v", "time"));
+            final long giveUpAt = now() + bootDiagEventsWaitMs;
+            final java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean();
+            final java.util.concurrent.atomic.AtomicBoolean cut = new java.util.concurrent.atomic.AtomicBoolean();
+            final java.util.concurrent.atomic.AtomicBoolean counted = new java.util.concurrent.atomic.AtomicBoolean();
+            Thread guard = new Thread("boot-diag-events-guard") { public void run() {
+                while (!finished.get() && now() < giveUpAt) ApDaemon.sleep(200);
+                if (!finished.get()) { addChildCpu(process, counted); cut.set(true); process.destroy(); }
+            } };
+            guard.setDaemon(true); guard.setPriority(Thread.MIN_PRIORITY); guard.start();
+            BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()), 8192);
+            try {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.indexOf("boot_progress_") >= 0) {
+                        long bootMs = bootProgressValue(line);
+                        if (calibrateOnly) {
+                            long lineTimeOfDay = timeOfDayMs(line);
+                            if (bootMs >= 0 && lineTimeOfDay >= 0) clock.calibrate(lineTimeOfDay, bootMs);
+                            continue;
+                        }
+                        if (steps.size() >= bootDiagMaxSteps) continue;
+                        if (bootMs < 0) bootMs = lineElapsedMs(line);
+                        if (bootMs >= 0 && bootMs <= bootDiagUntilMs) steps.add(row(bootMs, bodyOf(line)));
+                    } else if (!calibrateOnly && (line.indexOf("am_proc_start") >= 0 || line.indexOf("am_activity_launch_time") >= 0)) {
+                        long elapsedMs = lineElapsedMs(line);
+                        if (elapsedMs < 0 || elapsedMs > bootDiagUntilMs) continue;
+                        String text = line.indexOf("am_proc_start") >= 0 ? procStartText(line) : launchTimeText(line);
+                        if (text == null) continue;
+                        if (processes.size() < bootDiagMaxProcs) processes.add(row(elapsedMs, maskDiagValues(text))); else droppedProcesses++;
+                    }
+                }
+            } catch (java.io.IOException readFailed) {
+                if (!cut.get()) throw readFailed;                         // 시간 한도에 걸려 끊긴 것은 읽은 데까지 씀
+            } finally {
+                finished.set(true);
+                reader.close();
+                if (cut.get()) process.destroy();                       // 지킴이가 끊은 경우는 끊기 전에 이미 잼
+                else {
+                    int pid = childPid(process);
+                    long ownTicks = pid > 0 ? processCpuTicks(String.valueOf(pid)) : -1;   // 다 읽은 직후: 아직 안 거둬졌으면 자기 값
+                    boolean exited = waitExit(process, 1000);           // 자바 7(안드로이드 4.4)에는 시간 한도 있는 waitFor 가 없음
+                    long reapedAfter = childrenCpuTicks("self");
+                    synchronized (this) {
+                        if (counted.compareAndSet(false, true)) {
+                            if (ownTicks >= 0) childCpuTicks += ownTicks;
+                            else if (exited && reapedBefore >= 0 && reapedAfter >= reapedBefore) { childCpuTicks += reapedAfter - reapedBefore; childCpuUpperBound = true; }
+                            else childCpuMissing++;
+                        }
+                    }
+                    if (!exited) process.destroy();
+                }
+            }
+        }
+        // 자식이 끝나고 거둬질 때까지 최대 limitMs 기다림(끝났으면 true)
+        private static boolean waitExit(Process process, long limitMs) {
+            long giveUpAt = now() + limitMs;
+            while (true) {
+                try { process.exitValue(); return true; }
+                catch (IllegalThreadStateException running) { if (now() >= giveUpAt) return false; ApDaemon.sleep(20); }
+            }
+        }
+        // "… I/am_proc_start(  600): [0,900,1002,com.android.bluetooth,service,com.android.bluetooth/.btservice.AdapterService]"
+        //   → "프로세스 시작 com.android.bluetooth (service com.android.bluetooth/.btservice.AdapterService)"
+        static String procStartText(String line) {
+            String[] fields = bracketFields(line, 6);
+            if (fields == null || fields.length < 5) return null;
+            String text = "프로세스 시작 " + fields[3].trim() + " (" + fields[4].trim() + (fields.length > 5 ? " " + fields[5].trim() : "") + ")";
+            return text.length() > 180 ? text.substring(0, 180) + "…" : text;
+        }
+        // "… I/am_activity_launch_time(  600): [0,1123456,com.hkmc.launcher/.Home,1200,1200]" → "첫 화면 com.hkmc.launcher/.Home +1200ms"
+        static String launchTimeText(String line) {
+            String[] fields = bracketFields(line, 8);
+            if (fields == null) return null;
+            for (int index = 0; index < fields.length; index++) {
+                if (fields[index].indexOf('/') < 0) continue;
+                String time = index + 1 < fields.length ? fields[index + 1].trim() : "?";
+                return "첫 화면 " + fields[index].trim() + " +" + time + "ms";
+            }
+            return null;
+        }
+        private static String[] bracketFields(String line, int limit) {
+            int open = line.indexOf('['), close = line.lastIndexOf(']');
+            if (open < 0 || close <= open) return null;
+            return line.substring(open + 1, close).split(",", limit);
+        }
+        // "… I/boot_progress_start(  100): 1200" → 1200(부팅 뒤 ms), 못 읽으면 -1
+        static long bootProgressValue(String line) {
+            int colon = line.indexOf("): ");
+            if (colon < 0) return -1;
+            int digitsStart = colon + 3, digitsEnd = digitsStart;
+            while (digitsEnd < line.length() && Character.isDigit(line.charAt(digitsEnd))) digitsEnd++;
+            if (digitsEnd == digitsStart || digitsEnd - digitsStart > 12) return -1;
+            return Long.parseLong(line.substring(digitsStart, digitsEnd));
+        }
+
+        // 고른 태그의 줄 하나. 잡음은 세지 않고, 한도(부팅 초반·태그별·전체)를 넘은 줄은 정리하지 않고 버린다(줄 정리는 남길 줄만)
+        private void collectLine(String line, long elapsedMs) {
+            if (containsAny(line, BOOT_DIAG_NOISE)) { noiseLines++; return; }
+            String tag = rawTag(line);
+            int messageAt = line.indexOf("): ");
+            String rawMessage = tag + (messageAt >= 0 ? line.substring(messageAt) : line.substring(Math.min(line.length(), 18)));
+            if (lastBody.length() > 0 && rawMessage.equals(lastRawMessage)) { repeats++; return; }   // 바로 앞에 남긴 줄과 같은 줄: 정리하지 않고 셈
+            int[] tagRows = rowsPerTag.get(tag);
+            boolean early = elapsedMs < bootDiagEarlyMs;
+            boolean full = true;
+            if (rows >= bootDiagMaxRows) droppedTotal++;
+            else if (early && earlyRows >= bootDiagMaxEarlyRows) droppedEarly++;
+            else if (tagRows != null && tagRows[0] >= bootDiagMaxTagRows) droppedTag++;
+            else full = false;
+            if (full) { flushRepeats(); lastBody = ""; lastRawMessage = ""; return; }   // 버린 줄이 끼면 반복 세기를 끊음
+            String body = bodyOf(line);                                 // "태그: 글"(pid 뺌, 주소·번호·비밀값 가림)
+            if (body.equals(lastBody)) { repeats++; lastRawMessage = rawMessage; return; }   // 가린 뒤 같아진 줄(번호만 다름 등)도 한 번만
+            flushRepeats();
+            lastBody = body; lastRawMessage = rawMessage;
+            rows++;
+            if (early) earlyRows++;
+            if (tagRows == null) rowsPerTag.put(tag, tagRows = new int[1]);
+            tagRows[0]++;
+            btProjectionRows.add(row(elapsedMs, body));
+        }
+        private void flushRepeats() {
+            if (repeats > 0) btProjectionRows.add("        (앞 줄 " + repeats + "번 더)");
+            repeats = 0;
+        }
+        // "12-28 05:36:29.780 I/PhoneProjection( 1234): 글" → "PhoneProjection"(형식이 다르면 "")
+        static String rawTag(String line) {
+            if (line.length() < 23 || line.charAt(20) != '/') return "";
+            int pidOpen = line.indexOf('(', 21);
+            int colon = line.indexOf(": ", 21);
+            int end = pidOpen > 0 && (colon < 0 || pidOpen < colon) ? pidOpen : colon;
+            return end > 21 ? line.substring(21, end).trim() : "";
+        }
+        static String bodyOf(String line) {
+            String message = maskDiagValues(cleanLogLine(line));
+            int space = message.indexOf(' ');
+            String body = space > 0 ? message.substring(space + 1) : message;
+            return body.length() > 220 ? body.substring(0, 220) + "…" : body;
+        }
+        // 공유될 수 있는 USB 파일이라: ssid·psk·password·key·pin 값, 기기 이름, 붙여 쓴 12자리 주소, 전화번호 같은 7자리 넘는 숫자를 가림
+        static String maskDiagValues(String text) {
+            String masked = DIAG_SECRET_PATTERN.matcher(text).replaceAll("$1$2***");
+            masked = DIAG_KEY_PATTERN.matcher(masked).replaceAll("$1$2***");
+            masked = DIAG_NAME_PATTERN.matcher(masked).replaceAll("$1$2(이름)");
+            masked = DIAG_HEX_ADDRESS_PATTERN.matcher(masked).replaceAll("(주소)");
+            return DIAG_NUMBER_PATTERN.matcher(masked).replaceAll("#######");
+        }
+        private static String row(long elapsedMs, String body) {
+            return String.format(java.util.Locale.US, "%6.1f  %s", elapsedMs / 1000.0, body);
+        }
+
+        private long cachedElapsedNow() {
+            long nano = System.nanoTime();
+            if (elapsedCached < 0 || nano - elapsedCachedAtNano >= 100000000L) { elapsedCached = kernelNowMs(); elapsedCachedAtNano = nano; }
+            return elapsedCached;
+        }
+        // 줄의 시각을 부팅 뒤 ms 로(-1: 계산 못 함). 벽시계는 200ms 에 한 번만 본다
+        private long lineElapsedMs(String line) {
+            long lineTimeOfDay = timeOfDayMs(line);
+            if (lineTimeOfDay < 0) return -1;
+            long elapsedNow = cachedElapsedNow();
+            if (elapsedNow < 0) return -1;
+            if (clock.needsCheck(elapsedNow)) clock.observe(wallTimeOfDayMs(), elapsedNow);
+            long elapsedMs = clock.toElapsed(lineTimeOfDay, elapsedNow);
+            if (elapsedMs < 0) unplacedLines++;                         // 시계가 맞춰지기 전 줄인데 그 전 차이를 모름 등
+            return elapsedMs;
+        }
+        static long timeOfDayMs(String line) {
+            if (line.length() < 18 || line.charAt(8) != ':' || line.charAt(11) != ':' || line.charAt(14) != '.') return -1;
+            try {
+                return ((Integer.parseInt(line.substring(6, 8)) * 60L + Integer.parseInt(line.substring(9, 11))) * 60L
+                        + Integer.parseInt(line.substring(12, 14))) * 1000L + Integer.parseInt(line.substring(15, 18));
+            } catch (NumberFormatException unreadable) { return -1; }
+        }
+        private static long wallTimeOfDayMs() {
+            java.util.Calendar calendar = java.util.Calendar.getInstance();
+            return ((calendar.get(java.util.Calendar.HOUR_OF_DAY) * 60L + calendar.get(java.util.Calendar.MINUTE)) * 60L
+                    + calendar.get(java.util.Calendar.SECOND)) * 1000L + calendar.get(java.util.Calendar.MILLISECOND);
+        }
+
+        // 시동 줄과 덮어쓸지: null 이면 이번 부팅은 시동이 꺼진 채 깨어난 것(지난 진단을 그대로 둠)
+        private String ignitionText() {
+            long onAt = ignitionOnAt, firstAt = firstPowerReadAt;
+            int firstValue = firstPowerValue;
+            if (onAt >= 0 && onAt <= bootDiagUntilMs) {
+                if (firstValue == POWER_ON) return "시동: 부팅 뒤 " + seconds(firstAt) + "초 첫 확인 때 이미 켜짐";
+                return "시동: 부팅 뒤 " + seconds(firstAt) + "초 첫 확인 때 꺼짐(" + powerName(firstValue) + "), 부팅 뒤 " + seconds(onAt)
+                        + "초에 켜짐 — 그 앞의 블루투스·AA 줄은 시동 전입니다";
+            }
+            if (firstAt >= 0) return null;                              // 전원값을 읽었는데 이 구간에 한 번도 0(켜짐)이 아님
+            int power = micomPowerStatus();                             // 데몬이 아직 시동을 확인하지 않음(동글 기다림 등): 지금 값으로
+            if (power == POWER_ON) return "시동: 데몬이 확인하기 전(동글·순정 준비 기다림) — 부팅 뒤 " + (bootDiagUntilMs / 1000) + "초 때 켜짐";
+            if (power == POWER_DELAY || power == POWER_PRE_OFF || power == POWER_OFF) return null;
+            return "시동: 모름(전원값을 읽지 못함)";
+        }
+
+        private void write() {
+            flushRepeats();
+            String ignition = ignitionText();
+            if (ignition == null) {
+                log("부팅 진단: 시동이 꺼진 채 깨어난 부팅이라 파일을 남기지 않음(지난 진단 그대로 둠) — " + cpuSummary(false));
+                return;
+            }
+            StringBuilder text = new StringBuilder();
+            text.append("== 부팅 진단: ").append(new SimpleDateFormat("MM-dd HH:mm:ss").format(new Date()))
+                .append(" 기록 — 부팅 뒤 ").append(bootDiagUntilMs / 1000).append("초까지, 데몬은 부팅 뒤 ")
+                .append(seconds(startedAt)).append("초에 시작 ==\n");
+            text.append("왼쪽 숫자는 부팅 뒤 초. 순정이 부팅 뒤 무엇을 언제 띄우는지 보는 기록이며 동작은 바꾸지 않습니다.\n");
+            text.append(ignition).append('\n');
+            String bootId = rawFirstLine("/proc/sys/kernel/random/boot_id").trim();
+            if (bootId.length() >= 8) text.append("부팅 ID: ").append(bootId.substring(0, 8)).append(" (상태 리포트가 지금 부팅과 비교해 이번/지난 부팅을 표시)\n");
+            text.append("블루투스 먼저 깨우기(실험): ").append(btEarlyResult).append('\n');
+            text.append("덜 급한 앱 쉬게 하기(실험): ").append(quietAtBoot ? "이번 부팅에 적용됨" : "이번 부팅에는 적용 안 됨").append('\n');
+            text.append("진단이 쓴 CPU: ").append(cpuSummary(true)).append('\n');
+            text.append("읽은 범위: 첫 줄 부팅 뒤 ").append(firstLineElapsed < 0 ? "-" : seconds(firstLineElapsed))
+                .append("초(크면 버퍼가 이미 돌아 앞 줄이 없음), 받은 줄 ").append(streamLines).append("개, 끝난 까닭: ")
+                .append(endReason.length() > 0 ? endReason : "-").append(calibratedAtStart ? ", 시계 맞춤: 부팅 단계 값" : "").append('\n');
+            if (unplacedLines > 0) text.append("시각을 부팅 뒤 초로 바꾸지 못해 뺀 줄 ").append(unplacedLines).append("개(시계가 맞춰지기 전 줄일 수 있음)\n");
+            if (eventsProblem.length() > 0) text.append("부팅 단계·앱 시작: ").append(eventsProblem).append('\n');
+            text.append("전화번호 같은 긴 숫자·블루투스 주소·기기 이름·비밀값은 가렸습니다.\n");
+            appendSection(text, "부팅 단계(events, 값 = 부팅 뒤 ms)", steps, null);
+            appendSection(text, "앱 프로세스 시작·첫 화면(events)", processes, droppedProcesses > 0 ? "한도를 넘어 " + droppedProcesses + "줄은 뺌" : null);
+            StringBuilder dropNote = new StringBuilder();
+            int dropped = droppedEarly + droppedTag + droppedTotal;
+            if (dropped > 0) {
+                dropNote.append("한도를 넘어 ").append(dropped).append("줄은 뺌 —");
+                if (droppedEarly > 0) dropNote.append(" 부팅 뒤 ").append(bootDiagEarlyMs / 1000).append("초 전 구간 ").append(droppedEarly);
+                if (droppedTag > 0) dropNote.append(" 한 태그 한도 ").append(droppedTag);
+                if (droppedTotal > 0) dropNote.append(" 전체 한도 ").append(droppedTotal);
+            }
+            if (noiseLines > 0) dropNote.append(dropNote.length() > 0 ? ", " : "").append("잡음(설정 검색 색인·화면 전환 알림) ").append(noiseLines).append("줄 뺌");
+            appendSection(text, "블루투스·폰 프로젝션 줄(고른 태그: " + BOOT_DIAG_TAGS.length + "개)", btProjectionRows, dropNote.length() > 0 ? dropNote.toString() : null);
+            try {
+                File target = new File(root + BOOT_DIAG_FILE);
+                File folder = target.getParentFile();
+                if (folder != null && !folder.isDirectory()) folder.mkdirs();
+                File temporary = new File(target.getPath() + ".tmp");
+                FileOutputStream output = new FileOutputStream(temporary);
+                try { output.write(text.toString().getBytes("UTF-8")); } finally { output.close(); }
+                temporary.setReadable(true, false);
+                if (!temporary.renameTo(target)) { temporary.delete(); log("부팅 진단: 파일을 쓰지 못함"); return; }
+            } catch (Throwable failed) { log("부팅 진단: 파일을 쓰지 못함 — " + rootCause(failed)); return; }
+            log("부팅 진단: 부팅 뒤 " + (bootDiagUntilMs / 1000) + "초까지 기록함 — 부팅 단계 " + steps.size() + "개, 앱 시작·첫 화면 " + processes.size()
+                    + "개, 블루투스·프로젝션 줄 " + rows + "개, " + cpuSummary(false) + "(USB 저장 파일의 '부팅 진단')");
+        }
+        // 쓴 CPU 한 줄. detail: 파일 머리용(나눠 적기·같은 동안 헤드유닛 전체 사용률)
+        private String cpuSummary(boolean detail) {
+            long threadTicks = threadCpuNanos >= 0 ? threadCpuNanos / 10000000L : -1;   // ns → 틱(10ms)
+            long diagTicks = childCpuTicks + Math.max(0, threadTicks);
+            String diagSeconds = String.format(java.util.Locale.US, "%.2f", diagTicks / CLOCK_TICKS_PER_SECOND);
+            String share = "";
+            String systemUse = "";
+            if (systemCpuStart != null && systemCpuEnd != null) {
+                long totalTicks = systemCpuEnd[0] - systemCpuStart[0], idleTicks = systemCpuEnd[1] - systemCpuStart[1];
+                if (totalTicks > 0) {
+                    share = String.format(java.util.Locale.US, "%.2f%%", diagTicks * 100.0 / totalTicks);
+                    systemUse = String.format(java.util.Locale.US, "%.0f%%", (totalTicks - idleTicks) * 100.0 / totalTicks)
+                            + (systemCpuEnd[2] > 0 ? "(켜진 코어 " + systemCpuEnd[2] + "개 평균)" : "");
+                }
+            }
+            if (!detail) return "진단 CPU " + diagSeconds + "초" + (share.length() > 0 ? "(헤드유닛 CPU 의 " + share + ")" : "");
+            StringBuilder text = new StringBuilder(diagSeconds).append("초(logcat ")
+                .append(String.format(java.util.Locale.US, "%.2f", childCpuTicks / CLOCK_TICKS_PER_SECOND)).append("초")
+                .append(childCpuMissing > 0 ? "+못 잰 " + childCpuMissing + "개" : "").append(childCpuUpperBound ? "(events 읽기는 같은 동안 끝난 다른 명령 포함, 최대치)" : "").append(" + 읽는 스레드 ")
+                .append(threadTicks < 0 ? "못 잼" : String.format(java.util.Locale.US, "%.2f초", threadTicks / CLOCK_TICKS_PER_SECOND)).append(')');
+            if (share.length() > 0) text.append(" — 같은 동안 헤드유닛 CPU 전체의 ").append(share).append(", 헤드유닛 전체 사용률 ").append(systemUse);
+            if (selfCpuTicks >= 0) text.append(", 이 패키지 데몬 전체(핫스팟·AA 감시 포함) ")
+                .append(String.format(java.util.Locale.US, "%.2f", selfCpuTicks / CLOCK_TICKS_PER_SECOND)).append('초');
+            return text.toString();
+        }
+        private static String seconds(long elapsedMs) { return String.format(java.util.Locale.US, "%.1f", elapsedMs / 1000.0); }
+        private static void appendSection(StringBuilder text, String title, List<String> lines, String note) {
+            text.append("\n-- ").append(title).append(" --\n");
+            if (lines.isEmpty()) text.append("  (없음)\n");
+            for (String line : lines) text.append(line).append('\n');
+            if (note != null) text.append("  (").append(note).append(")\n");
+        }
+    }
+
     // logcat "-v time" 줄 앞의 "12-24 15:21:16.526" → 벽시계 ms(형식이 다르면 -1)
     static long logLineWallTime(String line) {
         if (line.length() < 18 || line.charAt(2) != '-' || line.charAt(5) != ' ' || line.charAt(8) != ':' || line.charAt(11) != ':' || line.charAt(14) != '.') return -1;
@@ -1283,6 +2177,7 @@ public final class ApDaemon {
         aaWakeResult = result; log("AA 깨우기: " + logText);
         if (linkActive || result.startsWith("연결됨") || result.equals("이미 연결됨") || result.equals("그만둠")) return;
         String why = result.equals("폰 없음") ? "휴대폰이 블루투스로 붙지 않음"
+                   : result.equals("AA 채널 없음") ? "휴대폰 블루투스는 붙었지만 AA 가 응답하지 않음"
                    : result.equals("AA 설정 꺼짐") ? "순정 안드로이드 오토 설정이 꺼져 있음"
                    : result.equals("대상 없음") ? "자동 연결할 휴대폰 기록이 없음"
                    : result.equals("서비스 없음") ? "순정 폰 프로젝션 서비스가 없음"
@@ -1470,7 +2365,8 @@ public final class ApDaemon {
         long earlyTriedSeq = 0, earlyIgnoreSeq = 0;                   // 빠른 첫 연결 시도를 한 준비 신호, 그 시도가 일으킨 줄의 끝
         boolean earlyRequested = false;                               // 빠른 첫 연결 요청을 실제로 보냈는가
         int attempts = 0;
-        boolean sppAsked = false, stockLogged = false;
+        boolean sppAsked = false, stockLogged = false, sppNudged = false;
+        long sppNudgeSeq = 0, sppNudgeAt = -1;                        // SPP 다시 요청을 보낸 때의 순서 번호·데몬 시계(결과를 적으면 -1)
         while (true) {
             long loopSeq = watcher.eventSeq, wakeDeadline = -1;
             if (aaSessionActive(projection)) {
@@ -1482,9 +2378,29 @@ public final class ApDaemon {
             String blocker = aaWakeBlocker(manual);
             if (blocker != null) { aaWakeFinish("그만둠", blocker + " — 그만둠"); return; }
             if (now() - eventWaitStart >= aaPhoneWaitMs) {
-                if (watcher.readySentSeq == 0) aaWakeFinish("폰 없음", (aaPhoneWaitMs / 1000) + "초 동안 폰의 AA 준비 신호가 없어 그만둠(폰 블루투스 연결이 안 됨)");
+                if (watcher.readySentSeq == 0 && watcher.btConnectedPrefix.length() > 0)
+                    aaWakeFinish("AA 채널 없음", (aaPhoneWaitMs / 1000) + "초 동안 폰의 AA 준비 신호가 없어 그만둠(폰 블루투스는 붙었지만 AA 무선 채널이 열리지 않음)");
+                else if (watcher.readySentSeq == 0) aaWakeFinish("폰 없음", (aaPhoneWaitMs / 1000) + "초 동안 폰의 AA 준비 신호가 없어 그만둠(폰 블루투스 연결이 안 됨)");
                 else aaWakeFinish("연결 안 됨", "연결되지 않음 — 이번 시동에는 더 시도하지 않음");
                 return;
+            }
+            if (!sppNudged && !manual && !aaRewaking && attempts == 0 && !earlyRequested) {   // 우리가 이미 연결을 요청했으면 그 길(준비 안 됨 → SPP)에 맡김
+                long nudgeAt = aaSppNudgeAt(watcher, eventWaitStart);
+                if (nudgeAt >= 0 && now() >= nudgeAt) {
+                    sppNudged = true;
+                    if (aaSppNudge(projection, mode, watcher, aaPhones)) { sppNudgeSeq = watcher.seq; sppNudgeAt = now(); }
+                    continue;
+                }
+                if (nudgeAt >= 0) wakeDeadline = nudgeAt;
+            }
+            if (sppNudgeAt >= 0) {                                    // 다시 요청 뒤 순정이 움직였는지 한 번만 적음(다음 차 로그로 효과를 보려고)
+                if (watcher.sppActivitySeq > sppNudgeSeq || watcher.readySentSeq > sppNudgeSeq) {
+                    log("AA 깨우기: 블루투스 채널 다시 요청 뒤 순정이 SPP 연결을 시작함(" + ((now() - sppNudgeAt) / 100) / 10.0 + "초 뒤)"); sppNudgeAt = -1;
+                } else if (now() - sppNudgeAt >= aaSppReactMs) {
+                    log("AA 깨우기: 블루투스 채널 다시 요청 뒤 " + (aaSppReactMs / 1000) + "초 동안 순정이 SPP 연결을 시작하지 않음(요청을 받지 않은 것으로 보임"
+                        + (watcher.btcmBusy ? ", 순정 블루투스 연결 관리가 아직 바쁨" : "") + ")");
+                    sppNudgeAt = -1;
+                } else if (wakeDeadline < 0 || wakeDeadline > sppNudgeAt + aaSppReactMs) wakeDeadline = sppNudgeAt + aaSppReactMs;
             }
             long readySeq = watcher.readySentSeq, runningSeq = watcher.ppRunningSeq;
             if (readySeq > handledReadySeq) {
@@ -1559,6 +2475,39 @@ public final class ApDaemon {
             if (watcher.eventSeq != loopSeq) sleep(Math.min(aaMinLoopMs, waitMs));   // 이번 반복 중에 사건이 또 생겼으면 잠깐만 쉬고 다시 봄
             else watcher.awaitChange(loopSeq, waitMs);                // 새 사건(준비·시작·결과 줄)이 오면 바로 깨어남
         }
+    }
+
+    // SPP 다시 요청을 할 때(데몬 시계). 조건: 지금 찍힌 블루투스 연결 줄이 있고(버퍼에서 다시 읽은 지난 줄은 아님) 지금도 붙어 있음,
+    // 그 연결 줄 앞 15초부터 지금까지 "준비 1" 이 없음(지난 주기의 준비 줄은 줄 시각으로 거름), 그 뒤 폰에 Wi-Fi 연결 요청·순정 연결 시작이 없음.
+    // 아니면 -1. 기다림을 시작하기 전에 붙었으면 기다림 시작부터 잰다
+    static long aaSppNudgeAt(AaLogWatcher watcher, long eventWaitStart) {
+        long liveSeq = watcher.btLiveSeq, liveAt = watcher.btLiveAt;
+        if (liveAt < 0 || liveSeq <= 0 || watcher.btConnectedPrefix.length() == 0) return -1;
+        if (watcher.startRequestSeq > liveSeq || watcher.stockConnectSeq > liveSeq) return -1;
+        if (watcher.readySentSeq > liveSeq) return -1;                                          // 연결 뒤에 준비 신호가 옴(정상 — 다른 길이 맡음)
+        if (watcher.readyLiveAt >= 0 && watcher.readyLiveAt >= liveAt - aaReadyNearBtMs) return -1;   // 연결 바로 전에 지금 찍힌 준비 신호
+        long readyWall = watcher.readySentWall, liveWall = watcher.btLiveWall;
+        if (readyWall >= 0 && liveWall >= 0 && readyWall >= liveWall - aaReadyNearBtMs) return -1;    // 줄 시각으로 연결 바로 전의 준비 신호(버퍼에서 읽은 줄)
+        return Math.max(liveAt, eventWaitStart) + aaSppNudgeMs;
+    }
+    // 폰 블루투스는 붙었는데 AA 준비 신호가 없을 때 블루투스 채널(SPP)을 한 번 다시 요청한다. 보냈으면 true.
+    // 통화·후진 중이거나, 블루투스에 붙은 폰이 AA 폰 기록의 폰인지 확인되지 않으면(다른 폰만 붙음 등) 하지 않음
+    private boolean aaSppNudge(SystemInterface projection, SystemInterface mode, AaLogWatcher watcher, List<String> aaPhones) {
+        String busy = aaBusyReason(projection, mode);
+        if (busy != null) { log("AA 깨우기: 폰 블루투스는 붙었는데 AA 준비 신호가 없음 — " + busy + "이라 블루투스 채널 다시 요청은 건너뜀"); return false; }
+        List<String> btDevices = connectedBtDevices(projection, watcher);
+        String phone = pickAaPhone(aaPhones, btDevices, watcher.btConnectedPrefix);
+        if (!phoneOnBluetooth(phone, btDevices, watcher)) {
+            log("AA 깨우기: 폰 블루투스는 붙었는데 AA 준비 신호가 없음 — 붙은 폰이 자동 연결 AA 폰인지 확인되지 않아 블루투스 채널 다시 요청은 건너뜀");
+            return false;
+        }
+        long busySince = watcher.btcmBusySince;
+        String busyNote = watcher.btcmBusy ? (busySince >= 0 ? ", 순정 블루투스 연결 관리가 " + ((now() - busySince) / 1000) + "초째 바쁨" : ", 순정 블루투스 연결 관리가 바쁨") : "";
+        try {
+            projection.call("requestConnectSPP", new Class<?>[] { String.class }, phone);
+            log("AA 깨우기: 폰 블루투스는 붙었는데 " + (aaSppNudgeMs / 1000) + "초 동안 AA 준비 신호가 없음 — 블루투스 채널(SPP) 다시 요청(폰 " + maskBtAddress(phone) + busyNote + ")");
+            return true;
+        } catch (Throwable failed) { log("AA 깨우기: requestConnectSPP 호출 실패 — " + rootCause(failed)); return false; }
     }
 
     // logcat 을 못 읽는 경우(또는 수동 시험): 신호 없이 연결 요청 → 안 되면 블루투스 채널 다시 요청 → 1회 더

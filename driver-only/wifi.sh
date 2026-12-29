@@ -16,6 +16,7 @@ kernel_expected=3.18.24-tcc        # 드라이버 vermagic 과 같아야 한다
 pkg_id=Danpung-Only-WiFidriver      # NEMESIS id(영문·숫자·-._ 만 허용)
 pkg_name=단풍전용와이파이드라이버
 run_dir=/data/local/tmp/$pkg_id     # 실행 중 상태(pid 등)
+boot_diag_file=$run_dir/bootdiag.txt   # 데몬이 부팅 뒤 90초 동안 남기는 부팅 진단(데몬 BOOT_DIAG_FILE 과 같은 경로)
 helper_bin=$app/bin/wifihelper
 [ -d "$run_dir" ] || mkdir "$run_dir" 2>/dev/null
 # 압축 해제 때 실행 권한이 빠졌으면 붙이고, 앱 폴더에서 못 붙이면 실행 폴더로 복사해 쓴다

@@ -9,7 +9,7 @@ PATH=$PATH:/system/bin:/system/xbin
 
 case "$1" in
     save-usb)
-        # 상태 스크립트의 USB 저장(리포트 + 핫스팟·드라이버 로그 한 파일)을 돌리고, 결과 줄만 골라 알린다
+        # 상태 스크립트의 USB 저장(리포트 + 핫스팟·드라이버 로그 + 부팅 진단 한 파일)을 돌리고, 결과 줄만 골라 알린다
         save_result=''
         save_busy=0
         sh "$app/status.sh" > "$run_dir/setting-save.out" 2>&1

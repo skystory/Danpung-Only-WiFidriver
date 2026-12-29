@@ -3,10 +3,10 @@ version=1.2
 id=Danpung-Only-WiFidriver
 name=단풍전용와이파이드라이버
 type=application,service
-package-version=2.9.4
+package-version=2.9.5
 short-desc="DN8 등 Gen5W에서 Realtek USB 동글로 단풍 무선 AA·CarPlay용 순정 핫스팟"
 detailed-desc="내장 Wi-Fi가 없는 Gen5W 헤드유닛(쏘나타 DN8 HEV에서 확인)에서 Realtek USB Wi-Fi 동글 드라이버 9종(RTL8851BU·88x2BU·8852BU·8852AU·8852CU·8812AU·8814AU·8821CU·8821AU)을 올리고, 순정 Wi-Fi가 동글로 핫스팟을 띄우게 해 단풍의 무선 Android Auto·CarPlay를 씁니다. 시동에 맞춘 핫스팟 켜기·끄기, 부팅 직후 AA 자동 연결 보조, 상태 화면 포함."
-changelog="AA 연결 보조·끊김 기록·시동 판정 버그 수정(2.9.1~2.9.3 재검토)"
+changelog="AA 기록 중복 수정, AA 안 붙을 때 다시 요청, 부팅 진단·부팅 빠르게 하기 실험 2가지(기본 끔) 추가"
 favicon=res/icon.png
 os="DN823HEV.KOR.*"
 models="dn8*"
@@ -110,6 +110,30 @@ default=1
 applies=connect
 show-if=aa-wake!=0
 
+[setting.16]
+key=bt-early
+type=checkbox
+title=블루투스 먼저 깨우기(실험)
+summary=부팅 때 블루투스가 켜지면 순정 블루투스 앱이 차례를 기다리지 않고 바로 시작하도록 부팅 알림을 먼저 보냅니다. 순정 파일은 바꾸지 않습니다. 휴대폰 연결이나 통화가 이상하면 끄고 다시 시작하세요.
+default=0
+applies=restart
+
+[setting.17]
+key=quiet-apps
+type=checkbox
+title=덜 급한 앱 쉬게 하기(실험)
+summary=부팅 때 순정 설정 앱 5개가 설정 검색 목록을 만들려고 뜨지 않게 해 휴대폰이 붙는 동안 헤드유닛의 부담을 줄입니다. 설정 화면은 그대로 열리지만 설정 검색 결과가 비거나 예전 것일 수 있습니다. 끄거나 패키지를 지우면 되돌립니다. 바꾼 뒤 10초쯤 있다가 다시 시작하세요.
+default=0
+applies=restart
+
+[setting.18]
+key=boot-diag
+type=checkbox
+title=부팅 진단 기록
+summary=부팅 뒤 1분 30초 동안 순정 블루투스·폰 프로젝션이 언제 뜨는지 따로 기록해 USB 저장 파일에 넣습니다(전화번호·주소·기기 이름·비밀값은 가림). 부팅 직후 연결 속도를 살펴볼 때만 켜세요. 시동을 켠 부팅만 남기고, 끄면 지난 기록도 지웁니다.
+default=0
+applies=restart
+
 [setting.20]
 type=heading
 title=로그·드라이버
@@ -118,7 +142,7 @@ title=로그·드라이버
 key=save-usb
 type=button
 title=로그를 USB에 저장
-summary=리포트와 로그 3가지를 꽂혀 있는 USB에 저장합니다.
+summary=리포트와 로그 3가지, 부팅 진단을 꽂혀 있는 USB에 저장합니다.
 button=저장
 run=setting.sh
 
@@ -126,9 +150,9 @@ run=setting.sh
 key=clear-logs
 type=button
 title=로그 삭제
-summary=이 패키지의 로그 3가지를 모두 지웁니다.
+summary=이 패키지의 로그 3가지와 부팅 진단을 모두 지웁니다.
 button=삭제
-confirm=이 패키지의 로그 3가지를 모두 지울까요?
+confirm=이 패키지의 로그 3가지와 부팅 진단을 모두 지울까요?
 run=setting.sh
 
 [setting.23]
