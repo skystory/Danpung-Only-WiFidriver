@@ -1,82 +1,64 @@
-# Build outputs & binaries
-build/
-out/
-dist/
-captures/
-usb_root/
-pkg_stage/
-.gradle/
-.externalNativeBuild/
-.cxx/
-*.apk
-*.aab
-*.dex
-*.class
-*.jar
-*.jar.sha256
-*.zip
-*.o
-*.os
-*.a
-*.so
-*.ko
-*.ko.xz
-*.img
-*.dylib
-*.dll
-*.exe
-__pycache__/
-*.pyc
-*.pyo
-.sconsign.dblite
-*_pyx.cpp
-*.egg-info/
+# ===== 공통: 5개 프로젝트가 같음 =====
 
-# Local environment & IDE
-local.properties
-.idea/
-*.iml
-.vscode/
-.DS_Store
-Thumbs.db
-venv/
-.venv/
-node_modules/
+# 작업 메모와 개인 자료 (PC 에만 둠)
+WORKLOG.md
+CLAUDE.md
+AGENTS.md
+_local/
+_to_delete/
+/cleanup.*
 
-# Secrets & keys
+# 서명 키와 비밀 값 (절대 올리지 않음)
+keystore/
+*.keystore
+*.jks
+*.p12
+*.pem
+keystore.properties
 .env
 .env.*
-*.jks
-*.keystore
-*.pem
-*.key
-*.p12
 
-# Vehicle dumps, logs & local reference files
+# 빌드 결과 (설치 파일은 GitHub 릴리스에 올림)
+dist/
+build/
+out/
+*.apk
+*.aab
+*.zip
+*.dex
+*.class
+*.idsig
+*.bundle
+__pycache__/
+*.pyc
+
+# 개발 도구와 PC 환경
+local.properties
+.gradle/
+.kotlin/
+.cxx/
+.externalNativeBuild/
+captures/
+.idea/
+.vscode/
+*.iml
+
+# 로그와 운영체제가 만드는 파일
 *.log
-rlog*
-qlog*
-*.bz2
-*.zst
-routes/
-realdata/
-*kernel_dump*/
-NEMESIS-logs/
-log/
-
-# Temporary & backup files
-*.bak
-*.orig
-*.rej
 *.tmp
-*.swp
-*~
-*.patch
+*.bak
+desktop.ini
+Thumbs.db
+.DS_Store
 
+# ===== 이 프로젝트만 =====
 
-# 더 쓰지 않는 예전 파일(남아 있어도 저장소에 넣지 않음)
-driver-only/bin/usbap
-driver-only/src/usbap.c
-driver-only/src/driver-patches/jmk-gpl/
-driver-only/modules/tcc897x/
-driver-only/modules/tcc803x/
+# 드라이버 모듈: package/modules 에 있어야 빌드되지만 용량이 커서 릴리스로만 배포
+*.ko
+*.ko.xz
+
+# 차량에서 꺼낸 기록
+NEMESIS-logs/
+Danpung-Only-WiFidriver-status.txt
+bootdiag.txt
+*kernel_dump*/

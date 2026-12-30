@@ -1,13 +1,9 @@
+# 5개 프로젝트가 같음. 차량에서 실행하는 파일은 줄바꿈이 LF 여야 한다
 * text=auto eol=lf
 *.sh text eol=lf
 *.data text eol=lf
-*.json text eol=lf
-*.py text eol=lf
-*.java text eol=lf
-*.c text eol=lf
-*.h text eol=lf
-*.yml text eol=lf
-*.md text eol=lf
-
-*.ps1 text eol=crlf
+gradlew text eol=lf
 *.bat text eol=crlf
+*.ps1 text eol=crlf
+*.bin binary
+*.keystore binary

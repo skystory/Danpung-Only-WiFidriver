@@ -1,0 +1,66 @@
+{
+  "name": "Danpung-Only-WiFidriver",
+  "displayName": "단풍전용와이파이드라이버",
+  "repository": "skystory/Danpung-Only-WiFidriver",
+  "version": {
+    "files": [
+      {
+        "path": "package/NEMESIS.data",
+        "namePattern": "(?m)^package-version=([0-9.]+)"
+      },
+      {
+        "path": "app/AndroidManifest.xml",
+        "namePattern": "android:versionName=\"([^\"]+)\"",
+        "codePattern": "android:versionCode=\"(\\d+)\""
+      }
+    ],
+    "previousPaths": [
+      "driver-only/NEMESIS.data"
+    ],
+    "format": "^\\d+\\.\\d+\\.\\d+$",
+    "example": "1.2.3",
+    "codeRule": "digits"
+  },
+  "build": {
+    "type": "nemesis",
+    "signingKeys": [
+      "app/release.keystore"
+    ],
+    "sourcePaths": [
+      "package",
+      "app",
+      "daemon"
+    ],
+    "app": {
+      "manifest": "app/AndroidManifest.xml",
+      "sources": "app/src",
+      "resources": "app/res",
+      "output": "app/out/DanpungWifiStatus.apk",
+      "keystore": "app/release.keystore",
+      "keyAlias": "danpungwifi",
+      "keystorePassword": "danpungwifi"
+    },
+    "daemon": {
+      "sources": "daemon",
+      "output": "app/out/danpungwifi.dex"
+    }
+  },
+  "release": {
+    "tag": "v{version}",
+    "title": "단풍전용와이파이드라이버 {version}",
+    "files": [
+      {
+        "name": "Danpung-Only-WiFidriver-{version}-usb.zip",
+        "description": "USB 설치용. 압축을 풀어 FAT32 USB 최상위에 넣고 헤드유닛에 꽂습니다"
+      },
+      {
+        "name": "Danpung-Only-WiFidriver-{version}-nemesis.zip",
+        "description": "NEMESIS 패키지 그대로. 패키지 스토어 제출·NEMESIS Manager 설치용"
+      }
+    ],
+    "footer": "NEMESIS `usb-handler` 1.17.1 이상이 필요합니다. 설치한 뒤 동글을 꽂고 재부팅하세요."
+  },
+  "git": {
+    "allowedFiles": []
+  }
+}

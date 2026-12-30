@@ -1,4 +1,6 @@
-# 단풍전용와이파이드라이버 (Danpung-Only-WiFidriver)
+# 단풍전용와이파이드라이버 상세 안내
+
+동작 방식, 설정, 로그 보는 법을 모은 문서입니다. 설치 방법은 [README](../README.md)를 먼저 보세요.
 
 > 표시 이름 **단풍전용와이파이드라이버**, NEMESIS id **`Danpung-Only-WiFidriver`**
 > (NEMESIS id 는 영문·숫자·`-._` 만 쓸 수 있어 한글 이름은 표시 이름으로 씁니다).
@@ -74,7 +76,7 @@ Realtek USB 무선랜 동글(9개 칩 계열)의 **드라이버를 직접 로드
 - 상태 화면(NEMESIS '런처')의 결과가 초록 `무선랜 USB 연결 정상, 순정 연동 준비됨`, 핫스팟 `핫스팟 켜짐(모드 2)`, 단풍 `단풍 ap=stock 대기` → 휴대폰 무선 연결 시 `단풍 ap=stock 사용 중`.
 - 핫스팟 데몬 로그: NEMESIS 로그 화면 → `단풍전용와이파이드라이버 / ap`.
 - 리포트의 "순정 Wi-Fi 연동" 부분: 연동 판정(첫 줄·status), 핫스팟 준비값, 순정 HAL 라이브러리 md5(게이트를 걸 수 있는 알려진 순정 파일인지),
-  hostapd 와 부모(netd 여야 순정), 단풍 판정, `dumpsys wifi` 요약, HAL 문자열(도우미 `bin/wifihelper`, 소스 `src/wifihelper.c`).
+  hostapd 와 부모(netd 여야 순정), 단풍 판정, `dumpsys wifi` 요약, HAL 문자열(도우미 `bin/wifihelper`, 소스 `native/wifihelper.c`).
 - 단풍 conn.txt 에 `wifiproj ap=stock` 이 보이면 2번 경로로 인식된 것입니다.
 
 ## 왜 직접 insmod 방식인가 (이전 실패와의 차이)
@@ -118,20 +120,22 @@ NEMESIS/단풍 패키지 메뉴에서 **단풍전용와이파이드라이버 →
 
 ## 구성 파일
 
+아래 경로는 설치된 패키지 안의 위치입니다. 저장소에서는 `package/` 폴더에 있고, 앱과 데몬은 빌드할 때 들어갑니다.
+
 - `NEMESIS.data` — 매니페스트 (id `Danpung-Only-WiFidriver`, 이름 단풍전용와이파이드라이버, 충돌: 같은 동글·핫스팟을 다루는 다른 패키지 — `depends` 참고)
 - `service.sh` — (서비스 wlan) 동글 판별 → 맞는 `.ko` 직접 insmod, 패닉 가드, CD 모드 꺼내기, AOA 가드, 대역 bcmdhd·핫스팟 준비
-- `apd.sh` + `bin/danpungwifi.dex` — (서비스 ap) 핫스팟 데몬, 소스 `src/ApDaemon.java`
-- `bin/hal-gate` + `bin/gate/*.bin` — 순정 HAL 게이트 LivePatch 도구, 조각 소스 `src/gate/cave.S`, `site.S`
+- `apd.sh` + `bin/danpungwifi.dex` — (서비스 ap) 핫스팟 데몬, 소스 `daemon/ApDaemon.java`
+- `bin/hal-gate` + `bin/gate/*.bin` — 순정 HAL 게이트 LivePatch 도구, 조각 소스 `native/gate/cave.S`, `site.S`
 - `wifi.sh` — 공통 환경·preflight + 드라이버 9종 USB 표(`all_modules`, `ids_<모듈>`) + `pick_module`(동글→모듈 선택)
-- `app/DanpungWifiStatus.apk` — **상태 화면 앱** (NEMESIS '런처'로 뜸. 소스·빌드·서명 키: `src/app/`)
+- `app/DanpungWifiStatus.apk` — **상태 화면 앱** (NEMESIS '런처'로 뜸. 소스·서명 키: 저장소의 `app/`)
 - `setting.sh` — NEMESIS 패키지 설정(1.18.0~)의 버튼(`run=`)과 설치 뒤 처리(`postinstall=`) — 아래 "패키지 설정"
 - `status.sh` — 상태 판정·리포트 (`--app` 요약만, `--report` 요약+전체 리포트, `--log wlan|ap` 로그 끝, `--clear-logs` 3개 탭 로그 비우기, 인자 없으면 3개 탭을 USB 파일 하나로 저장+요약)
 - `remove.sh` — 서비스 정지 대기, 가드 해제, 순정 연동 해제(대역 모듈), 재부팅 시 언로드 안내
-- `modules/nostack/*.ko.xz`, `modules/stack/*.ko.xz` — 드라이버 9개(xz 압축) + 대역 `bcmdhd.ko`(압축 안 함, 소스 `src/bcmdhd_stub.c`).
+- `modules/nostack/*.ko.xz`, `modules/stack/*.ko.xz` — 드라이버 9개(xz 압축) + 대역 `bcmdhd.ko`(압축 안 함, 소스 `native/bcmdhd_stub.c`).
   처음 쓸 때 꽂힌 동글의 드라이버 하나만 `/data/local/tmp/Danpung-Only-WiFidriver/modcache/<버전>/<빌드>/` 에 풀어 두고 이후엔 그대로 씀
   (xz CRC 로 검증, 업데이트하면 옛 버전 캐시는 지우고 새로 풂, insmod 가 실패하면 캐시를 지워 다음 시도에 다시 풂, 패키지 삭제 때 같이 지움).
   압축하지 않은 `.ko` 가 같은 폴더에 있으면 그것을 그대로 씀
-- `bin/wifihelper` — 도우미(정적 ARM, 소스 `src/wifihelper.c` + `src/xz/`): 모듈 압축 해제(`unxz`, XZ Embedded), 커널 심볼 확인, 패닉 기록 검사, CD 모드 꺼내기, HAL 문자열
+- `bin/wifihelper` — 도우미(정적 ARM, 소스 `native/wifihelper.c` + `native/xz/`): 모듈 압축 해제(`unxz`, XZ Embedded), 커널 심볼 확인, 패닉 기록 검사, CD 모드 꺼내기, HAL 문자열
 
 ### 로그와 상태 확인
 - **서비스 로그**: NEMESIS 매니저의 **로그 화면 → `단풍전용와이파이드라이버 / wlan`**.
@@ -179,11 +183,11 @@ NEMESIS Manager › My Packages › 단풍전용와이파이드라이버 페이�
 
 ## 드라이버 바이너리
 
-- 8851bu 소스: fofajardo/rtl8851bu + 공개된 GPL-2.0 차량용 패치(커널 3.18 호환·probe 보호) + `src/driver-patches/`(ethtool NULL 방지, 차량용 GPL 패치: usbfs 차단·뽑힘 대비·USB ID)
-- 88x2bu 소스: cilynx/rtl88x2bu + 공개된 GPL-2.0 차량용 패치(커널 3.18 호환·probe 보호) + `src/driver-patches/`(차량용 GPL 패치: usbfs 차단·뽑힘 대비)
-- 2.6.0 추가 7종(8852bu·8852au·8852cu·8812au·8814au·8821au·8821cu): upstream 소스 + `src/driver-patches/vehicle-gpl/<모듈>-vehicle.diff` (출처·내용은 `src/driver-patches/README.md`)
+- 8851bu 소스: fofajardo/rtl8851bu + 공개된 GPL-2.0 차량용 패치(커널 3.18 호환·probe 보호) + `native/driver-patches/`(ethtool NULL 방지, 차량용 GPL 패치: usbfs 차단·뽑힘 대비·USB ID)
+- 88x2bu 소스: cilynx/rtl88x2bu + 공개된 GPL-2.0 차량용 패치(커널 3.18 호환·probe 보호) + `native/driver-patches/`(차량용 GPL 패치: usbfs 차단·뽑힘 대비)
+- 2.6.0 추가 7종(8852bu·8852au·8852cu·8812au·8814au·8821au·8821cu): upstream 소스 + `native/driver-patches/vehicle-gpl/<모듈>-vehicle.diff` (출처·내용은 `native/driver-patches/README.md`)
 - 공통: 커널 3.18.24 / SaberMod GCC 4.7, vermagic `3.18.24-tcc SMP preempt mod_unload ARMv7 p2v8` (18개 모두 동일)
-- 대역 bcmdhd: `src/bcmdhd_stub.c`, 같은 커널·툴체인으로 빌드별
+- 대역 bcmdhd: `native/bcmdhd_stub.c`, 같은 커널·툴체인으로 빌드별
 - nostack(tcc897x 계열): `vexpress_defconfig` + 설정 조각(결과 설정이 이 차량에서 모듈 로드가 확인된 커널 설정과 바이트 동일) + 공용 헤더 패치
 - stack(tcc803x 계열): 차량 `/proc/config.gz` 설정 + 공용 헤더 패치 + tcc803x 전용 헤더 패치
 - 8851bu USB ID: `0bda:b851`, `0bda:b831`, `2001:332a`, `2c4e:0128`, `3625:010b`, `7392:e611`

@@ -1,6 +1,8 @@
 @echo off
-rem Danpung-Only-WiFidriver GitHub release - runs release.ps1 (double-click)
-rem Options: release.bat -DryRun / -Yes / -NoRelease / -MoveTag
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0release.ps1" %*
+rem Commit, push and create GitHub release from WORKLOG.md  (double-click, or: release.bat -DryRun / -GitOnly / -Yes)
+chcp 65001 >nul
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\release.ps1" %*
+set "SCRIPT_EXIT_CODE=%errorlevel%"
 echo.
 pause
+exit /b %SCRIPT_EXIT_CODE%
