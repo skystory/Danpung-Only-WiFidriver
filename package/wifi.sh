@@ -16,6 +16,8 @@ kernel_expected=3.18.24-tcc        # 드라이버 vermagic 과 같아야 한다
 pkg_id=Danpung-Only-WiFidriver      # NEMESIS id(영문·숫자·-._ 만 허용)
 pkg_name=단풍전용와이파이드라이버
 run_dir=/data/local/tmp/$pkg_id     # 실행 중 상태(pid 등)
+boot_times_file=$run_dir/boot-times     # 부팅 속도 비교표, 최근 10번(데몬 BOOT_TIMES_FILE 과 같은 경로)
+last_dongle_file=/dev/.danpungwifi-last-dongle   # 동글을 빼기 직전 상태(데몬 LAST_DONGLE_FILE 과 같은 경로)
 boot_diag_file=$run_dir/bootdiag.txt   # 데몬이 부팅 뒤 90초 동안 남기는 부팅 진단(데몬 BOOT_DIAG_FILE 과 같은 경로)
 helper_bin=$app/bin/wifihelper
 [ -d "$run_dir" ] || mkdir "$run_dir" 2>/dev/null
@@ -483,10 +485,57 @@ kernel_msgs() {
             [ -n "$kernel_line_sec" ] && [ "$kernel_line_sec" -le "$kmsg_mark_sec" ] && continue
         fi
         case "$kernel_line" in
+            *"Modules linked in"*|*"WARNING: CPU:"*|*"[<"*">]"*) ;;     # 경고·호출 경로는 kernel_warnings 가 통째로 보여 준다
             *8851bu*|*88x2bu*|*8852bu*|*8852au*|*8852cu*|*8812au*|*8814au*|*8821au*|*8821cu*|*rtl88*|*RTW*|*rtw_*|*"Unknown symbol"*|*disagrees*|*"invalid module"*|*"Exec format"*|*"no symbol version"*|*wlan0*|*kpp0*|*"New USB device found"*|*"USB disconnect"*)
                 echo "    $kernel_line" ;;
         esac
     done
+}
+
+# 커널 경고·오류를 내용째로: 제목 줄부터 호출 경로(end trace)까지. 어느 드라이버에서 났는지 가릴 때 본다
+#   - 제목을 모르는 경고는 "Modules linked in" 줄로 알아채고, 바로 앞 3줄을 함께 보여 준다
+#   - 한 건에 40줄, 모두 3건까지. 끝 줄이 없으면 시각이 2초 넘게 벌어진 줄에서 끝난 것으로 본다
+kernel_warning_max=3 kernel_warning_lines=40
+kernel_warnings() {
+    kmsg_mark_load
+    dmesg 2>/dev/null | {
+        warning_count=0 in_warning=0 warning_line_count=0 warning_sec=''
+        before_1='' before_2='' before_3=''
+        while IFS= read -r kernel_line; do
+            if [ -n "$kmsg_mark_sec" ]; then                    # 로그 삭제 전 줄은 건너뜀
+                kernel_line_seconds "$kernel_line"
+                [ -n "$kernel_line_sec" ] && [ "$kernel_line_sec" -le "$kmsg_mark_sec" ] && continue
+            fi
+            if [ $in_warning -eq 1 ]; then
+                kernel_line_seconds "$kernel_line"
+                if [ -n "$kernel_line_sec" ] && [ -n "$warning_sec" ] && [ $((kernel_line_sec - warning_sec)) -gt 2 ]; then in_warning=0; fi
+            fi
+            if [ $in_warning -eq 0 ]; then
+                warning_start=''
+                case "$kernel_line" in
+                    *"cut here ]"*|*"WARNING: CPU:"*|*"BUG: "*|*"kernel BUG at"*|*"Unable to handle kernel"*|*"Internal error: "*|*"blocked for more than"*|*"detected stall"*|*"page allocation failure"*) warning_start=title ;;
+                    *"Modules linked in"*) warning_start=middle ;;
+                esac
+                if [ -n "$warning_start" ]; then
+                    in_warning=1 warning_line_count=0 warning_count=$((warning_count + 1))
+                    kernel_line_seconds "$kernel_line"; warning_sec=$kernel_line_sec
+                    if [ $warning_count -le $kernel_warning_max ]; then
+                        echo "    [$warning_count]"
+                        if [ $warning_start = middle ]; then
+                            for before_line in "$before_3" "$before_2" "$before_1"; do [ -n "$before_line" ] && echo "    $before_line"; done
+                        fi
+                    fi
+                fi
+            fi
+            before_3=$before_2 before_2=$before_1 before_1=$kernel_line
+            [ $in_warning -eq 1 ] || continue
+            warning_line_count=$((warning_line_count + 1))
+            if [ $warning_count -le $kernel_warning_max ] && [ $warning_line_count -le $kernel_warning_lines ]; then echo "    $kernel_line"; fi
+            case "$kernel_line" in *"end trace"*) in_warning=0 ;; esac
+        done
+        if [ $warning_count -eq 0 ]; then echo "    (없음)"
+        elif [ $warning_count -gt $kernel_warning_max ]; then echo "    (모두 ${warning_count}건 — 처음 ${kernel_warning_max}건만 표시)"; fi
+    }
 }
 
 # ---------------------------------------------------------------------------

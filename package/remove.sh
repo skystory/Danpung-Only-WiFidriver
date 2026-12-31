@@ -44,5 +44,8 @@ rm -f "$tryfile" "$modfile" "$gbus_file" "$report_file" "$service_pidfile" "$apd
       "$panic_checked_file" "$state_dir"/off.* "$state_dir"/fail.* \
       "$state_dir/wlan.log" "$state_dir/wlan.log.prev" "$state_dir/wlan.boot" \
       "$run_dir/bootdiag.txt" "$run_dir/bootdiag.txt.tmp"
+# 부팅 속도 비교표는 업데이트 때 남긴다(NEMESIS 는 새 버전을 stage 폴더에 먼저 풀어 놓고 이 스크립트를 부름)
+rm -f "$boot_times_file.tmp" "$last_dongle_file" "$last_dongle_file.tmp"
+[ -d "/data/nemesis/stage/$pkg_id" ] || rm -f "$boot_times_file"
 rmdir "$run_dir" 2>/dev/null
 echo "AOA guard released ($guard_released), stock Wi-Fi link removed. Reboot to unload the dongle driver"

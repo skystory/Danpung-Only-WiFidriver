@@ -6,6 +6,7 @@ package/ 의 파일은 모두 패키지에 그대로 들어가므로 필요 없�
 import hashlib
 import io
 import re
+import xml.etree.ElementTree as ElementTree
 import zipfile
 from pathlib import Path
 
@@ -19,6 +20,8 @@ BUILT_FILES = {'app/DanpungWifiStatus.apk': PROJECT_ROOT / 'app/out/DanpungWifiS
 MODULE_FOLDERS = ('nostack', 'stack')                       # 커널의 스택 보호 유무에 따라 골라 쓴다
 DRIVER_NAMES = ('8812au', '8814au', '8821au', '8821cu', '8851bu', '8852au', '8852bu', '8852cu', '88x2bu')
 XZ_MAGIC = b'\xfd7zXZ\x00'
+ANDROID_NAMESPACE = '{http://schemas.android.com/apk/res/android}'
+REQUIRED_PERMISSIONS = {'android.permission.GET_TASKS': '차량 펌웨어가 화면을 닫을 때 확인해, 없으면 상태 화면이 꺼집니다'}
 METADATA_LIMITS = {'short-desc': 64, 'changelog': 64, 'detailed-desc': 256}     # 넘으면 NEMESIS 가 설치를 거부한다(글자 수)
 FIXED_TIME = (2026, 12, 29, 0, 0, 0)                        # 같은 입력이면 같은 ZIP 이 나오게
 
@@ -48,7 +51,16 @@ def expected_modules():
         | {f'modules/{folder}/bcmdhd.ko' for folder in MODULE_FOLDERS}
 
 
+def check_app_permissions():
+    manifest_root = ElementTree.parse(PROJECT_ROOT / 'app/AndroidManifest.xml').getroot()
+    declared_permissions = {permission.get(ANDROID_NAMESPACE + 'name') for permission in manifest_root.iter('uses-permission')}
+    for permission_name, reason in REQUIRED_PERMISSIONS.items():
+        if permission_name not in declared_permissions:
+            raise SystemExit(f'app/AndroidManifest.xml 에 {permission_name} 권한이 없습니다. {reason}')
+
+
 def check_sources(metadata, package_entries):
+    check_app_permissions()
     for key, limit in METADATA_LIMITS.items():
         length = len(metadata_value(metadata, key))
         if length > limit:
@@ -79,6 +91,9 @@ def verify_package(package_data, metadata, version):
             manifest = apk.read('AndroidManifest.xml')
             for required_text in (APP_ID, version):
                 assert required_text.encode('utf-16le') in manifest or required_text.encode() in manifest, f'APK 에 {required_text} 없음'
+            for permission_name, reason in REQUIRED_PERMISSIONS.items():
+                if permission_name.encode('utf-16le') not in manifest and permission_name.encode() not in manifest:
+                    raise SystemExit(f'만든 APK 에 {permission_name} 권한이 없습니다. {reason}')
             assert any(name.startswith('META-INF/') and name.endswith('.RSA') for name in apk.namelist()), 'v1 서명 없음'
     assert metadata_value(metadata, 'id') == PACKAGE_ID
     assert metadata_value(metadata, 'package') == APP_ID

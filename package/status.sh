@@ -70,7 +70,7 @@ full_report() {
     echo "modules:" $(ls "$modules" 2>/dev/null)
     if [ -f "$settings_file" ]; then
         settings_text=''
-        for setting_pair in "aa-wake:1:자동 연결 보조" "auto-repair:1:핫스팟 자동 복구" "link-log:1:끊김 원인 기록" "keep-hotspot:0:시동 꺼도 핫스팟 유지" "fast-first:1:빠른 첫 연결 시도" "bt-early:0:블루투스 먼저 깨우기(실험)" "quiet-apps:0:덜 급한 앱 쉬게 하기(실험)" "boot-diag:0:부팅 진단 기록"; do
+        for setting_pair in "aa-wake:1:자동 연결 보조" "auto-repair:1:핫스팟 자동 복구" "link-log:1:끊김 원인 기록" "keep-hotspot:0:시동 꺼도 핫스팟 유지" "cp-wake:0:카플레이 자동 연결 보조(실험)" "fast-first:1:빠른 첫 연결 시도" "bt-early:0:블루투스 먼저 깨우기(실험)" "quiet-apps:0:덜 급한 앱 쉬게 하기(실험)" "boot-diag:0:부팅 진단 기록"; do
             setting_key=${setting_pair%%:*}; setting_rest=${setting_pair#*:}
             setting_get "$setting_key" "${setting_rest%%:*}"
             case "$setting_value" in 0) setting_state=끔 ;; *) setting_state=켬 ;; esac
@@ -82,6 +82,16 @@ full_report() {
         echo "패키지 설정: 없음(NEMESIS 1.18 미만) — 모두 기본값$([ -f "$run_dir/aa-wake.off" ] && echo ", 자동 연결 보조는 aa-wake.off 로 끔")"
     fi
     echo "풀어 둔 모듈($package_version):" $(ls "$module_cache" 2>/dev/null)
+    echo
+    # 동글을 빼고 USB 를 꽂아 저장할 때: 빼기 직전까지 어떤 상태였는지 함께 보여 준다
+    if ! wlan_present && [ -s "$last_dongle_file" ]; then
+        echo "-- 동글을 빼기 직전 상태 --"
+        while IFS= read -r dongle_line; do echo "  $dongle_line"; done < "$last_dongle_file"
+        echo
+    fi
+    echo "-- 부팅 속도 비교 (최근 10번, 숫자는 부팅 뒤 초 / '신호 뒤'는 AA 신호부터 연결까지) --"
+    if [ -s "$boot_times_file" ]; then while IFS= read -r boot_line; do echo "  $boot_line"; done < "$boot_times_file"
+    else echo "  (아직 없음 — 시동을 켜고 휴대폰이 붙은 부팅부터 쌓임)"; fi
     echo
 
     if usb_adb_on; then
@@ -166,7 +176,12 @@ full_report() {
     hostapd_found=$(hostapd_list)
     if [ -n "$hostapd_found" ]; then
         echo "      hostapd: $hostapd_found"
-        case "$hostapd_found" in *"부모=netd"*) echo "[OK]  순정(netd) hostapd 가 핫스팟을 띄움" ;; *) echo "      [주의] netd 가 아닌 hostapd — 단풍이 독립 AP(3번)로 판정할 수 있음" ;; esac
+        case "$hostapd_found" in
+            *"부모=netd"*)
+                if wlan_present; then echo "[OK]  순정(netd) hostapd 가 핫스팟을 띄움"
+                else echo "[--]  hostapd 는 떠 있지만 동글(wlan0)이 없어 핫스팟은 켜져 있지 않음"; fi ;;
+            *) echo "      [주의] netd 가 아닌 hostapd — 단풍이 독립 AP(3번)로 판정할 수 있음" ;;
+        esac
     else
         echo "[--]  hostapd 없음 — 핫스팟 꺼짐(휴대폰 무선 연결을 시작하면 순정이 켬)"
     fi
@@ -199,6 +214,8 @@ full_report() {
     kmsg_mark_load
     [ -n "$kmsg_mark_sec" ] && echo "    (로그 삭제 뒤의 줄만 — 커널 시각 ${kmsg_mark_sec}초 이후)"
     kernel_msgs
+    echo "-- 커널 경고·오류 --"
+    kernel_warnings
 }
 
 # 로그 파일 하나를 통째로(회전된 .1 이 있으면 그것부터) — USB 저장용
@@ -274,6 +291,8 @@ case "$ap_state_value" in
     14) ap_text="핫스팟 실패" ;;
     *)  ap_text="핫스팟 상태 모름" ;;
 esac
+# 동글이 없으면 순정이 "켜는 중"에 머물러도 핫스팟은 나오지 않는다
+case "$ap_state_value" in 12|13) wlan_present || ap_text="핫스팟 대기(동글 없음)" ;; esac
 danpung_wlan_state
 case "$danpung_mode" in
     stock) danpung_short="단풍 ap=stock 사용 중" ;;

@@ -3,14 +3,14 @@ version=1.2
 id=Danpung-Only-WiFidriver
 name=단풍전용와이파이드라이버
 type=application,service
-package-version=2.9.5
+package-version=2.9.7
 short-desc="DN8 등 Gen5W에서 Realtek USB 동글로 단풍 무선 AA·CarPlay용 순정 핫스팟"
 detailed-desc="내장 Wi-Fi가 없는 Gen5W 헤드유닛(쏘나타 DN8 HEV에서 확인)에서 Realtek USB Wi-Fi 동글 드라이버 9종(RTL8851BU·88x2BU·8852BU·8852AU·8852CU·8812AU·8814AU·8821CU·8821AU)을 올리고, 순정 Wi-Fi가 동글로 핫스팟을 띄우게 해 단풍의 무선 Android Auto·CarPlay를 씁니다. 시동에 맞춘 핫스팟 켜기·끄기, 부팅 직후 AA 자동 연결 보조, 상태 화면 포함."
-changelog="AA 기록 중복 수정, AA 안 붙을 때 다시 요청, 부팅 진단·부팅 빠르게 하기 실험 2가지(기본 끔) 추가"
+changelog="상태 화면을 닫을 때 꺼지던 오류와 겹친 AA 연결 요청 수정, 같은 동글을 쓰는 새 패키지와 함께 설치 방지"
 favicon=res/icon.png
 os="DN823HEV.KOR.*"
 models="dn8*"
-depends=usb-handler@>=1.17.1,!usbwifi.hotspot,!usbwifi.native,!korea.projection,!jmk-wifi,!stock.hotspot
+depends=usb-handler@>=1.17.1,!usbwifi.hotspot,!usbwifi.native,!korea.projection,!jmk-wifi,!stock.hotspot,!USBdongle-WiFi-driver
 preinstall=wifi.sh
 postinstall=setting.sh
 preuninstall=remove.sh
@@ -111,6 +111,14 @@ applies=connect
 show-if=aa-wake!=0
 
 [setting.16]
+key=cp-wake
+type=checkbox
+title=카플레이 자동 연결 보조(실험)
+summary=부팅이나 시동 직후 등록된 아이폰이 블루투스로 붙었는데 20초 안에 카플레이가 뜨지 않으면 이 패키지가 대신 연결을 요청합니다. 순정 폰 프로젝션 설정에서 그 아이폰의 자동 연결이 켜져 있어야 합니다. 연결이 꼬이면 끄세요.
+default=0
+applies=connect
+
+[setting.17]
 key=bt-early
 type=checkbox
 title=블루투스 먼저 깨우기(실험)
@@ -118,7 +126,7 @@ summary=부팅 때 블루투스가 켜지면 순정 블루투스 앱이 차례�
 default=0
 applies=restart
 
-[setting.17]
+[setting.18]
 key=quiet-apps
 type=checkbox
 title=덜 급한 앱 쉬게 하기(실험)
@@ -126,7 +134,7 @@ summary=부팅 때 순정 설정 앱 5개가 설정 검색 목록을 만들려�
 default=0
 applies=restart
 
-[setting.18]
+[setting.19]
 key=boot-diag
 type=checkbox
 title=부팅 진단 기록

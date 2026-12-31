@@ -20,7 +20,10 @@ say() {
     case "$say_text" in -*) say_text=" $say_text" ;; esac
     log -t "$pkg_id" "$say_text"
 }
-log_kernel() { echo "---- 커널 메시지(드라이버/동글 관련) ----"; kernel_msgs; echo "----"; }
+log_kernel() {
+    echo "---- 커널 메시지(드라이버/동글 관련) ----"; kernel_msgs
+    echo "---- 커널 경고·오류 ----"; kernel_warnings; echo "----"
+}
 
 # 패닉 가드: 직전 부팅이 드라이버를 올리는 중 끊겼거나, 직전 부팅 커널 기록에 그 드라이버 탓 패닉이 있으면
 # 그 드라이버의 실패 횟수를 늘린다. 연속 $fail_limit 번이면 그 드라이버를 끈다(off.<모듈>, 다시 설치하면 풀림).
