@@ -68,8 +68,8 @@ public final class ApDaemon {
     static long aaSppNudgeMs = 25000;
     static long aaReadyNearBtMs = 15000;                              // 블루투스 연결 줄 앞 이만큼 안에 "준비 1" 이 있었으면 정상(연결 전에 준비가 먼저 오기도 함)
     static long aaSppReactMs = 10000;                                 // SPP 다시 요청 뒤 순정이 움직이는지(SPP 연결 시작·상태 바뀜) 보는 시간
-    // 빠른 첫 연결 시도: 폰 준비 신호 뒤 이만큼 있다가(AA 앱이 폰과 버전 확인을 마치게) 요청, 반응을 이만큼 지켜봄
     static long aaAppBackMs = 10000;                                  // AA 앱이 꺼졌다 다시 뜰 때 새 준비 신호를 기다리는 시간
+    // 빠른 첫 연결 시도: 폰 준비 신호 뒤 이만큼 있다가(AA 앱이 폰과 버전 확인을 마치게) 요청, 반응을 이만큼 지켜봄
     static long aaEarlyDelayMs = 300, aaEarlyWatchMs = 3000;          // 빠른 시도: 폰에 Wi-Fi 연결 요청까지 가면 보통처럼 aaWatchMs 까지 지켜봄
     static long aaMinLoopMs = 50;                                     // 신호 대기 반복의 최소 간격(줄이 몰릴 때 바인더 호출 폭주 방지)
     static String root = "";                          // 시험용 경로 접두사
@@ -1192,14 +1192,15 @@ public final class ApDaemon {
             if (processAlive(previousPid)) return;                    // 전의 AA 앱이 그대로 살아 있음 — 다시 시작된 것이 아님
             long requestAt = aaLastRequestAt;
             log("AA 앱이 다시 시작됨(pid " + previousPid + " → " + linePid + ") — "
-                + (requestAt < 0 ? "그 전에 보낸 AA 연결 요청 없음" : "마지막 AA 연결 요청은 " + ((now() - requestAt) / 1000) + "초 전"));
+                + (requestAt < 0 ? "핫스팟 데몬이 켜진 뒤 " + ((now() - daemonLoadedAt) / 1000) + "초 동안 보낸 AA 연결 요청 없음" : "마지막 AA 연결 요청은 " + ((now() - requestAt) / 1000) + "초 전"));
         }
         aaAppPid = linePid;
     }
     static final String AA_APP_LOG_TAG = "/AAProjection(";
     static final int LOG_TAG_POSITION_MAX = 24;                       // logcat -v time 줄에서 태그가 시작되는 자리(20)보다 조금 넉넉하게
     static volatile int aaAppPid = -1;                                // 마지막으로 본 AA 앱의 pid
-    static volatile long aaLastRequestAt = -1;                        // 우리가 마지막으로 AA 연결(connectPP)·블루투스 채널(SPP)을 요청한 때(데몬 시계)
+    static volatile long aaLastRequestAt = -1;                        // 우리가 마지막으로 AA 연결(connectPP)·블루투스 채널(SPP)을 요청한 때(데몬 시계). 데몬이 다시 뜨면 그 전 것은 모른다
+    static final long daemonLoadedAt = now();                         // 이 데몬이 켜진 때 — 위 값이 언제부터의 기록인지 로그에 적는다
 
     // AA 기록: 순정 AA 연결 단계와 무선 연결 끊김 원인이 찍히는 logcat 줄만 골라 핫스팟 로그에 옮긴다.
     // 폰 주소는 끝 두 자리만, 블루투스 기기 이름은 "폰" 으로 가린다. 시동이 켜져 있는 동안 계속 돈다(끊김 원인 기록)

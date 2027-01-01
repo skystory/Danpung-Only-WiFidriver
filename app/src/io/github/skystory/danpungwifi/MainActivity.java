@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.text.TextUtils;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -45,6 +46,7 @@ public class MainActivity extends Activity {
     private static final String PACKAGE_DIR = "/data/nemesis/apps/Danpung-Only-WiFidriver";
     private static final String STATUS_SCRIPT = PACKAGE_DIR + "/status.sh";
     private static final String[] NEMESIS_BINARIES = { "/system/xbin/nemesis", "/system/bin/nemesis" };
+    private static final String LOG_TAG = "DanpungWifi";
     private static final long COMMAND_TIMEOUT_MS = 40000;
     private static final long AUTO_REFRESH_MS = 15000;
     private static final int REPORT_DISPLAY_LIMIT = 128 * 1024;   // 리포트는 앞부분 128KB 까지
@@ -154,6 +156,19 @@ public class MainActivity extends Activity {
         mainHandler.removeCallbacksAndMessages(null);
         rootWorker.removeCallbacksAndMessages(null);
         rootWorkerThread.quit();
+    }
+
+    // 뒤로가기와 '닫기'가 모두 여기로 온다. 이 차의 펌웨어는 닫을 때 GET_TASKS 권한을 확인해 없으면 예외를 낸다.
+    // 권한은 매니페스트에 있지만, 받지 못했더라도 앱이 꺼지지 않고 화면만 뒤로 보내게 한다
+    @Override
+    public void finish() {
+        try {
+            super.finish();
+        } catch (SecurityException closeDenied) {
+            Log.w(LOG_TAG, "화면을 닫지 못해 뒤로 보냄", closeDenied);
+            try { moveTaskToBack(true); }
+            catch (SecurityException moveDenied) { Log.w(LOG_TAG, "화면을 뒤로 보내지도 못함", moveDenied); }
+        }
     }
 
     // ================================================================ 화면 구성
